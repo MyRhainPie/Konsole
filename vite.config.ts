@@ -4,8 +4,22 @@ import fs from 'fs';
 import path from 'path';
 import {defineConfig} from 'vite';
 
+const ROOT_PWA_FILES = [
+  '.nojekyll',
+  'manifest.json',
+  'sw.js',
+  'jsQR.js',
+  'icon.svg',
+  'pwa-192x192.png',
+  'pwa-512x512.png',
+  'pwa-maskable-512x512.png',
+  'apple-touch-icon.png',
+];
+
 export default defineConfig(() => {
   return {
+    base: './',
+    publicDir: false as const,
     plugins: [
       react(),
       tailwindcss(),
@@ -27,29 +41,39 @@ export default defineConfig(() => {
           }
         },
       },
+      // Copies root PWA files into dist/ and injects relative ./assets/* URLs into dist/sw.js.
       {
-        name: 'inject-sw-precache-assets',
+        name: 'copy-root-pwa-and-precache',
         apply: 'build',
         closeBundle(error?: Error): void {
           if (error) {
             return;
           }
           const distDir = path.resolve(__dirname, 'dist');
-          const swPath = path.join(distDir, 'sw.js');
-          const assetsDir = path.join(distDir, 'assets');
-          if (!fs.existsSync(swPath) || !fs.existsSync(assetsDir)) {
+          if (!fs.existsSync(distDir)) {
             return;
           }
-          const assetFiles = fs
-            .readdirSync(assetsDir)
-            .filter((name) => !name.endsWith('.map'))
-            .map((name) => `/assets/${name}`);
-          const swContent = fs.readFileSync(swPath, 'utf8');
-          const updated = swContent.replace(
-            '/* __PRECACHE_BUILD_ASSETS__ */ []',
-            JSON.stringify(assetFiles),
-          );
-          fs.writeFileSync(swPath, updated, 'utf8');
+          for (const filename of ROOT_PWA_FILES) {
+            const srcFile = path.resolve(__dirname, filename);
+            const destFile = path.join(distDir, filename);
+            if (fs.existsSync(srcFile)) {
+              fs.copyFileSync(srcFile, destFile);
+            }
+          }
+          const swPath = path.join(distDir, 'sw.js');
+          const assetsDir = path.join(distDir, 'assets');
+          if (fs.existsSync(swPath) && fs.existsSync(assetsDir)) {
+            const assetFiles = fs
+              .readdirSync(assetsDir)
+              .filter((name) => !name.endsWith('.map'))
+              .map((name) => `./assets/${name}`);
+            const swContent = fs.readFileSync(swPath, 'utf8');
+            const updated = swContent.replace(
+              '/* __PRECACHE_BUILD_ASSETS__ */ []',
+              JSON.stringify(assetFiles),
+            );
+            fs.writeFileSync(swPath, updated, 'utf8');
+          }
         },
       },
     ],

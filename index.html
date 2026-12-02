@@ -23,12 +23,805 @@
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
     <meta name="apple-mobile-web-app-title" content="Konsole" />
-    <link rel="manifest" href="/manifest.json" />
-    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
-    <link rel="icon" type="image/svg+xml" href="/icon.svg" />
+    <link rel="manifest" href="./manifest.json" crossorigin="use-credentials" />
+    <link rel="apple-touch-icon" href="./apple-touch-icon.png" />
+    <link rel="icon" type="image/svg+xml" href="./icon.svg" />
+    <style>
+      :root {
+        --bg: #181a28;
+        --panel: #252940;
+        --panel-deep: #1e2236;
+        --ink: #0c0d16;
+        --text: #f4f4f8;
+        --muted: #9aa0c2;
+        --teal: #4fd1c5;
+        --teal-hover: #6ae0d5;
+        --coral: #ff6b6b;
+        --coral-hover: #ff8282;
+        --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
+      }
+
+      *,
+      *::before,
+      *::after {
+        box-sizing: border-box;
+      }
+
+      html {
+        background-color: var(--bg);
+        color: var(--text);
+        font-family: var(--font-mono);
+        overscroll-behavior: none;
+        touch-action: manipulation;
+        -webkit-text-size-adjust: 100%;
+      }
+
+      body {
+        margin: 0;
+        min-height: 100dvh;
+        display: flex;
+        flex-direction: column;
+        background-color: var(--bg);
+        color: var(--text);
+        font-family: var(--font-mono);
+        overscroll-behavior: none;
+        touch-action: manipulation;
+        -webkit-font-smoothing: antialiased;
+      }
+
+      body[data-state="playing"] {
+        position: fixed;
+        inset: 0;
+        overflow: hidden;
+        overscroll-behavior: none;
+        touch-action: none;
+        user-select: none;
+        -webkit-user-select: none;
+      }
+
+      .hidden {
+        display: none !important;
+      }
+
+      .k-tabular {
+        font-variant-numeric: tabular-nums;
+      }
+
+      /* Minimal 32-bit Console Header */
+      .k-header {
+        position: sticky;
+        top: 0;
+        z-index: 30;
+        height: 48px;
+        border-bottom: 2px solid var(--ink);
+        background-color: var(--panel);
+      }
+
+      .k-header-inner {
+        max-width: 1024px;
+        height: 100%;
+        margin: 0 auto;
+        padding: 0 16px;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 16px;
+      }
+
+      .k-brand {
+        font-size: 16px;
+        font-weight: 700;
+        letter-spacing: 0.18em;
+        color: var(--text);
+        text-transform: uppercase;
+        white-space: nowrap;
+        flex-shrink: 0;
+      }
+
+      /* Main Content Area */
+      .k-main {
+        width: 100%;
+        max-width: 1024px;
+        margin: 0 auto;
+        flex: 1 1 auto;
+        display: flex;
+        flex-direction: column;
+        padding: 20px 16px calc(92px + env(safe-area-inset-bottom, 0px));
+      }
+
+      /* 32-bit Panels & Tactile Hard-Shadow Buttons */
+      .k-panel {
+        border: 2px solid var(--ink);
+        border-radius: 2px;
+        background-color: var(--panel);
+        box-shadow: 4px 4px 0 var(--ink);
+      }
+
+      .k-btn,
+      .k-btn-sm {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 8px;
+        font-family: var(--font-mono);
+        font-size: 12px;
+        font-weight: 700;
+        letter-spacing: 0.12em;
+        text-transform: uppercase;
+        border: 2px solid var(--ink);
+        border-radius: 2px;
+        cursor: pointer;
+        white-space: nowrap;
+        transition: transform 120ms steps(4), box-shadow 120ms steps(4), background-color 120ms ease-out, opacity 120ms ease-out;
+      }
+
+      .k-btn {
+        min-height: 44px;
+        padding: 10px 16px;
+        box-shadow: 4px 4px 0 var(--ink);
+      }
+
+      .k-btn:active:not(:disabled) {
+        transform: translate(2px, 2px);
+        box-shadow: 2px 2px 0 var(--ink);
+      }
+
+      .k-btn-sm {
+        min-height: 32px;
+        padding: 6px 12px;
+        box-shadow: 3px 3px 0 var(--ink);
+      }
+
+      .k-btn-sm:active:not(:disabled) {
+        transform: translate(2px, 2px);
+        box-shadow: 1px 1px 0 var(--ink);
+      }
+
+      .k-btn:focus-visible,
+      .k-btn-sm:focus-visible,
+      .k-cart-play:focus-visible {
+        outline: 2px solid var(--teal);
+        outline-offset: 2px;
+      }
+
+      .k-btn-teal {
+        background-color: var(--teal);
+        color: var(--ink);
+      }
+
+      .k-btn-teal:hover {
+        background-color: var(--teal-hover);
+      }
+
+      .k-btn-panel {
+        background-color: var(--panel);
+        color: var(--text);
+      }
+
+      .k-btn-panel:hover {
+        background-color: #2f3450;
+      }
+
+      .k-btn-coral {
+        background-color: var(--coral);
+        color: var(--ink);
+      }
+
+      .k-btn-coral:hover {
+        background-color: var(--coral-hover);
+      }
+
+      .k-full {
+        width: 100%;
+      }
+
+      /* CARTRIDGES View */
+      .k-view {
+        animation: k-view-in 120ms ease-out both;
+      }
+
+      .k-empty-wrap {
+        min-height: 60dvh;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+      }
+
+      .k-empty-panel {
+        width: 100%;
+        max-width: 260px;
+        padding: 20px;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        text-align: center;
+        gap: 16px;
+      }
+
+      .k-empty-slot {
+        width: 100%;
+        padding: 28px 16px;
+        border: 2px dashed #464d73;
+        border-radius: 2px;
+        background-color: var(--bg);
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+      }
+
+      .k-empty-icon {
+        width: 44px;
+        height: 44px;
+        margin-bottom: 12px;
+        border: 2px solid var(--ink);
+        border-radius: 2px;
+        background-color: var(--panel);
+        color: var(--teal);
+        display: flex;
+        align-items: center;
+        justify-content: center;
+      }
+
+      .k-empty-label {
+        margin: 0;
+        font-size: 12px;
+        font-weight: 700;
+        letter-spacing: 0.14em;
+        color: var(--text);
+        text-transform: uppercase;
+      }
+
+      .k-grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fill, minmax(145px, 1fr));
+        gap: 16px;
+      }
+
+      .k-cart {
+        position: relative;
+        display: flex;
+        flex-direction: column;
+        border: 2px solid var(--ink);
+        border-radius: 2px;
+        background-color: var(--panel);
+        box-shadow: 4px 4px 0 var(--ink);
+        transition: transform 120ms steps(4), box-shadow 120ms steps(4), border-color 120ms ease-out;
+      }
+
+      .k-cart:hover {
+        border-color: var(--teal);
+      }
+
+      .k-cart:active {
+        transform: translate(2px, 2px);
+        box-shadow: 2px 2px 0 var(--ink);
+      }
+
+      .k-cart-del {
+        position: absolute;
+        top: 6px;
+        right: 6px;
+        z-index: 10;
+        width: 28px;
+        height: 28px;
+        min-height: 28px;
+        padding: 0;
+        font-size: 15px;
+        line-height: 1;
+        letter-spacing: 0;
+        background-color: var(--bg);
+        color: var(--text);
+      }
+
+      .k-cart-del:hover {
+        background-color: var(--coral);
+        color: var(--ink);
+      }
+
+      .k-cart-play {
+        width: 100%;
+        height: 100%;
+        padding: 0;
+        border: 0;
+        background: transparent;
+        color: inherit;
+        font-family: inherit;
+        display: flex;
+        flex-direction: column;
+        text-align: left;
+        cursor: pointer;
+      }
+
+      .k-cart-grip {
+        height: 40px;
+        padding: 0 44px 0 10px;
+        border-bottom: 2px solid var(--ink);
+        background-color: var(--panel-deep);
+        display: flex;
+        flex-direction: column;
+        justify-content: center;
+        gap: 4px;
+      }
+
+      .k-grip-ridge {
+        display: block;
+        width: 100%;
+        height: 3px;
+        background-color: #121422;
+      }
+
+      .k-grip-short {
+        width: 80%;
+      }
+
+      .k-cart-body {
+        flex: 1 1 auto;
+        padding: 10px;
+        display: flex;
+        flex-direction: column;
+      }
+
+      .k-cart-sticker {
+        min-height: 112px;
+        flex: 1 1 auto;
+        border: 2px solid var(--ink);
+        border-radius: 2px;
+        background-color: var(--bg);
+        display: flex;
+        flex-direction: column;
+        overflow: hidden;
+      }
+
+      .k-cart-stripe {
+        height: 16px;
+        width: 100%;
+        border-bottom: 2px solid var(--ink);
+      }
+
+      .k-cart-meta {
+        flex: 1 1 auto;
+        padding: 10px;
+        display: flex;
+        flex-direction: column;
+        justify-content: space-between;
+        gap: 8px;
+      }
+
+      .k-cart-title {
+        margin: 0;
+        font-size: 12px;
+        font-weight: 700;
+        line-height: 1.35;
+        letter-spacing: 0.04em;
+        color: var(--text);
+        text-transform: uppercase;
+        word-break: break-word;
+        display: -webkit-box;
+        -webkit-line-clamp: 2;
+        -webkit-box-orient: vertical;
+        overflow: hidden;
+      }
+
+      .k-cart-foot {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        font-size: 10px;
+        font-weight: 700;
+        letter-spacing: 0.08em;
+        color: var(--muted);
+        text-transform: uppercase;
+      }
+
+      .k-cart-notch-wrap {
+        margin-top: 8px;
+        display: flex;
+        justify-content: center;
+      }
+
+      .k-cart-notch {
+        display: block;
+        width: 32px;
+        height: 6px;
+        border-top: 2px solid #121422;
+        background-color: var(--panel-deep);
+      }
+
+      /* SCANNER View */
+      .k-scanner-wrap {
+        width: 100%;
+        max-width: 448px;
+        margin: 0 auto;
+        display: flex;
+        flex-direction: column;
+        gap: 16px;
+      }
+
+      .k-bezel {
+        padding: 10px;
+      }
+
+      .k-viewport {
+        position: relative;
+        aspect-ratio: 1 / 1;
+        width: 100%;
+        overflow: hidden;
+        border: 2px solid var(--ink);
+        background-color: #10121e;
+      }
+
+      .k-viewport video {
+        display: block;
+        width: 100%;
+        height: 100%;
+        object-fit: cover;
+      }
+
+      .k-reticle {
+        position: absolute;
+        inset: 0;
+        width: 100%;
+        height: 100%;
+        pointer-events: none;
+      }
+
+      .k-reticle path {
+        transition: stroke 120ms ease-out;
+      }
+
+      .k-cam-fallback {
+        position: absolute;
+        inset: 0;
+        z-index: 10;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: 14px;
+        padding: 20px;
+        text-align: center;
+        background-color: #10121e;
+      }
+
+      .k-cam-msg {
+        margin: 0;
+        font-size: 12px;
+        font-weight: 700;
+        letter-spacing: 0.12em;
+        color: var(--coral);
+        text-transform: uppercase;
+      }
+
+      /* Pixel Toast Banner */
+      .k-toast {
+        position: fixed;
+        right: 16px;
+        bottom: calc(74px + env(safe-area-inset-bottom, 0px));
+        left: 16px;
+        z-index: 40;
+        max-width: 448px;
+        margin: 0 auto;
+        padding: 10px 14px;
+        border: 2px solid var(--ink);
+        border-radius: 2px;
+        box-shadow: 4px 4px 0 var(--ink);
+        text-align: center;
+        font-size: 12px;
+        font-weight: 700;
+        letter-spacing: 0.08em;
+        text-transform: uppercase;
+        background-color: var(--coral);
+        color: var(--ink);
+      }
+
+      .k-toast[data-tone="info"] {
+        background-color: var(--teal);
+      }
+
+      .k-toast-anim {
+        animation: k-toast-in 120ms steps(4) both;
+      }
+
+      /* Offline Banner */
+      .k-offline {
+        position: fixed;
+        top: 56px;
+        left: 50%;
+        transform: translateX(-50%);
+        z-index: 35;
+        padding: 6px 12px;
+        border: 2px solid var(--ink);
+        border-radius: 2px;
+        background-color: #f6c453;
+        color: var(--ink);
+        box-shadow: 3px 3px 0 var(--ink);
+        font-size: 11px;
+        font-weight: 700;
+        letter-spacing: 0.1em;
+        text-transform: uppercase;
+        white-space: nowrap;
+      }
+
+      /* Chunky Fixed 2-Tab Bottom Navigation Bar */
+      .k-nav {
+        position: fixed;
+        right: 0;
+        bottom: 0;
+        left: 0;
+        z-index: 30;
+        border-top: 2px solid var(--ink);
+        background-color: var(--panel);
+        padding-bottom: env(safe-area-inset-bottom, 0px);
+      }
+
+      .k-tablist {
+        max-width: 1024px;
+        height: 56px;
+        margin: 0 auto;
+        padding: 6px 12px;
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 8px;
+      }
+
+      .k-tab {
+        min-height: 42px;
+        background-color: var(--bg);
+        color: rgba(244, 244, 248, 0.8);
+      }
+
+      .k-tab:hover {
+        background-color: #1f2235;
+      }
+
+      .k-tab[aria-selected="true"] {
+        background-color: var(--teal);
+        color: var(--ink);
+      }
+
+      /* Fullscreen Sandboxed Player Overlay */
+      .k-player {
+        position: fixed;
+        inset: 0;
+        z-index: 50;
+        background-color: var(--ink);
+        touch-action: none;
+        overscroll-behavior: none;
+      }
+
+      .k-player-host {
+        width: 100%;
+        height: 100%;
+      }
+
+      .k-player iframe {
+        display: block;
+        width: 100%;
+        height: 100%;
+        border: 0;
+        background-color: #000000;
+      }
+
+      .k-eject {
+        position: fixed;
+        top: calc(12px + env(safe-area-inset-top, 0px));
+        right: calc(12px + env(safe-area-inset-right, 0px));
+        z-index: 60;
+        min-height: 36px;
+        padding: 6px 12px;
+      }
+
+      .k-eject-dimmed {
+        opacity: 0.2;
+      }
+
+      .k-eject-dimmed:hover,
+      .k-eject-dimmed:focus-visible {
+        opacity: 1;
+      }
+
+      /* Install Guide Modal */
+      .k-modal-backdrop {
+        position: fixed;
+        inset: 0;
+        z-index: 70;
+        background-color: rgba(12, 13, 22, 0.8);
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 16px;
+      }
+
+      .k-modal {
+        width: 100%;
+        max-width: 340px;
+        padding: 20px;
+      }
+
+      .k-modal-title {
+        margin: 0 0 12px;
+        font-size: 13px;
+        font-weight: 700;
+        letter-spacing: 0.12em;
+        color: var(--teal);
+        text-transform: uppercase;
+      }
+
+      .k-modal-body {
+        margin: 0 0 16px;
+        font-size: 12px;
+        line-height: 1.6;
+        color: var(--text);
+        white-space: pre-line;
+      }
+
+      @keyframes k-toast-in {
+        from {
+          opacity: 1;
+          transform: translateY(12px);
+        }
+        to {
+          opacity: 1;
+          transform: translateY(0);
+        }
+      }
+
+      @keyframes k-view-in {
+        from {
+          opacity: 0;
+          transform: translateY(4px);
+        }
+        to {
+          opacity: 1;
+          transform: translateY(0);
+        }
+      }
+
+      @media (prefers-reduced-motion: reduce) {
+        *,
+        *::before,
+        *::after {
+          animation-duration: 0.01ms !important;
+          animation-iteration-count: 1 !important;
+          transition-duration: 0.01ms !important;
+        }
+      }
+    </style>
   </head>
-  <body class="bg-[#181a28] text-[#f4f4f8] antialiased selection:bg-[#4fd1c5]/30 selection:text-[#f4f4f8]">
-    <div id="root"></div>
-    <script type="module" src="/src/main.tsx"></script>
+  <body>
+    <header class="k-header">
+      <div class="k-header-inner">
+        <span class="k-brand">KONSOLE</span>
+        <button type="button" id="btn-install" class="k-btn-sm k-btn-teal">
+          <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true">
+            <path d="M12 3v12m0 0-4-4m4 4 4-4M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" />
+          </svg>
+          <span>INSTALL</span>
+        </button>
+      </div>
+    </header>
+
+    <div id="offline-banner" class="k-offline hidden" role="status" aria-live="polite">
+      OFFLINE MODE
+    </div>
+
+    <main class="k-main">
+      <section id="view-cartridges" class="k-view" aria-label="Cartridge Library"></section>
+
+      <section id="view-scanner" class="k-view k-scanner-wrap hidden" aria-label="QR Scanner">
+        <div class="k-panel k-bezel">
+          <div id="scanner-viewport" class="k-viewport">
+            <video id="scanner-video" autoplay muted playsinline></video>
+            <svg class="k-reticle" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
+              <path id="reticle-path" fill="none" stroke-linecap="square" />
+            </svg>
+            <div id="camera-fallback" class="k-cam-fallback hidden">
+              <p id="camera-message" class="k-cam-msg">NO CAMERA FOUND</p>
+              <button type="button" id="btn-camera-retry" class="k-btn-sm k-btn-panel">
+                RETRY
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <input
+          id="qr-file-input"
+          data-testid="qr-file-input"
+          type="file"
+          accept="image/*"
+          tabindex="-1"
+          aria-hidden="true"
+          class="hidden"
+        />
+        <button type="button" id="btn-load-qr" class="k-btn k-btn-panel k-full">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+            <rect x="3" y="3" width="18" height="18" rx="1" />
+            <circle cx="9" cy="9" r="2" />
+            <path d="m21 15-5-5L5 21" />
+          </svg>
+          <span>LOAD QR IMAGE</span>
+        </button>
+      </section>
+    </main>
+
+    <div
+      id="pixel-toast"
+      data-testid="pixel-toast"
+      class="k-toast hidden"
+      role="status"
+      aria-live="polite"
+    ></div>
+
+    <nav class="k-nav" aria-label="Console views">
+      <div class="k-tablist" role="tablist" aria-label="Konsole views">
+        <button
+          type="button"
+          id="tab-cartridges"
+          role="tab"
+          aria-selected="true"
+          class="k-btn-sm k-tab"
+        >
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+            <rect x="3" y="3" width="7" height="7" />
+            <rect x="14" y="3" width="7" height="7" />
+            <rect x="3" y="14" width="7" height="7" />
+            <rect x="14" y="14" width="7" height="7" />
+          </svg>
+          <span>CARTRIDGES</span>
+        </button>
+
+        <button
+          type="button"
+          id="tab-scanner"
+          role="tab"
+          aria-selected="false"
+          class="k-btn-sm k-tab"
+        >
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+            <path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3z" />
+            <circle cx="12" cy="13" r="3" />
+          </svg>
+          <span>SCANNER</span>
+        </button>
+      </div>
+    </nav>
+
+    <div
+      id="player-overlay"
+      class="k-player hidden"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Sandboxed Cartridge Player"
+    >
+      <button
+        type="button"
+        id="btn-eject"
+        data-testid="eject-button"
+        data-dimmed="false"
+        class="k-btn-sm k-btn-coral k-eject"
+      >
+        ▲ EJECT
+      </button>
+      <div id="player-frame-host" class="k-player-host"></div>
+    </div>
+
+    <div
+      id="install-modal"
+      class="k-modal-backdrop hidden"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="install-modal-title"
+    >
+      <div class="k-panel k-modal">
+        <h2 id="install-modal-title" class="k-modal-title">INSTALL KONSOLE</h2>
+        <p id="install-modal-body" class="k-modal-body"></p>
+        <button type="button" id="btn-install-close" class="k-btn-sm k-btn-teal k-full">
+          OK
+        </button>
+      </div>
+    </div>
+
+    <script defer src="./jsQR.js"></script>
+    <script type="module" src="./konsole.js"></script>
   </body>
 </html>
