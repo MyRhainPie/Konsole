@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none">
+  <rect width="512" height="512" fill="#181a28"/>
+  <!-- 32-bit Cartridge Silhouette with Hard Shadow -->
+  <rect x="108" y="96" width="312" height="336" rx="14" fill="#0c0d16"/>
+  <rect x="96" y="84" width="312" height="336" rx="14" fill="#252940" stroke="#0c0d16" stroke-width="12"/>
+  <!-- Notched Top Grip Grooves -->
+  <rect x="136" y="106" width="232" height="14" rx="4" fill="#181a28"/>
+  <rect x="136" y="130" width="232" height="14" rx="4" fill="#181a28"/>
+  <!-- Cartridge Label Block -->
+  <rect x="132" y="172" width="240" height="184" rx="8" fill="#181a28" stroke="#0c0d16" stroke-width="10"/>
+  <rect x="148" y="188" width="208" height="44" rx="4" fill="#4fd1c5"/>
+  <!-- Corner Coral Pip + Play Chevron -->
+  <rect x="316" y="256" width="32" height="32" rx="4" fill="#ff6b6b"/>
+  <path d="M172 254L244 294L172 334V254Z" fill="#f4f4f8"/>
+</svg>

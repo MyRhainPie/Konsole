@@ -1,0 +1,128 @@
+@import "tailwindcss";
+
+@theme {
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
+  --font-sans: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
+}
+
+@layer base {
+  html {
+    background-color: #181a28;
+    color: #f4f4f8;
+    font-family: var(--font-mono);
+    overscroll-behavior: none;
+    touch-action: manipulation;
+    -webkit-text-size-adjust: 100%;
+  }
+
+  body {
+    margin: 0;
+    min-height: 100dvh;
+    background-color: #181a28;
+    color: #f4f4f8;
+    overscroll-behavior: none;
+    touch-action: manipulation;
+  }
+
+  body[data-state="playing"] {
+    position: fixed;
+    inset: 0;
+    overflow: hidden;
+    overscroll-behavior: none;
+    touch-action: none;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+}
+
+/* 32-bit Handheld Hard Shadow & Tactile Press Physics */
+.k-panel {
+  border: 2px solid #0c0d16;
+  background-color: #252940;
+  box-shadow: 4px 4px 0 #0c0d16;
+}
+
+.k-btn {
+  border: 2px solid #0c0d16;
+  box-shadow: 4px 4px 0 #0c0d16;
+  transition: transform 120ms steps(4), box-shadow 120ms steps(4), background-color 120ms ease-out, opacity 120ms ease-out;
+}
+
+.k-btn:active:not(:disabled) {
+  transform: translate(2px, 2px);
+  box-shadow: 2px 2px 0 #0c0d16;
+}
+
+.k-btn-sm {
+  border: 2px solid #0c0d16;
+  box-shadow: 3px 3px 0 #0c0d16;
+  transition: transform 120ms steps(4), box-shadow 120ms steps(4), background-color 120ms ease-out, opacity 120ms ease-out;
+}
+
+.k-btn-sm:active:not(:disabled) {
+  transform: translate(2px, 2px);
+  box-shadow: 1px 1px 0 #0c0d16;
+}
+
+.k-cart {
+  border: 2px solid #0c0d16;
+  box-shadow: 4px 4px 0 #0c0d16;
+  transition: transform 120ms steps(4), box-shadow 120ms steps(4), border-color 120ms ease-out;
+}
+
+.k-cart:hover {
+  border-color: #4fd1c5;
+}
+
+.k-cart:active {
+  transform: translate(2px, 2px);
+  box-shadow: 2px 2px 0 #0c0d16;
+}
+
+.pb-safe {
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+.pt-safe {
+  padding-top: env(safe-area-inset-top, 0px);
+}
+
+@keyframes k-toast-in {
+  from {
+    opacity: 1;
+    transform: translateY(12px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes k-view-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.animate-k-toast {
+  animation: k-toast-in 120ms steps(4) both;
+}
+
+.animate-k-view {
+  animation: k-view-in 120ms ease-out both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

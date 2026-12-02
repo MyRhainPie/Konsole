@@ -1,0 +1,6 @@
+{
+  "name": "CartridgeQR",
+  "description": "Lightweight, offline-first PWA that scans QR codes containing data:text/html payloads and runs them inside a fullscreen sandboxed player.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": []
+}
