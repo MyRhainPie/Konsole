@@ -1,4 +1,4 @@
-const CACHE_NAME = 'konsole-32bit-v4';
+const CACHE_NAME = 'konsole-32bit-v5';
 
 // Zero external CDNs: precache all local app assets and local jsQR.js using
 // relative URLs resolved against registration scope (works on GitHub Pages
@@ -10,6 +10,7 @@ const CORE_ASSETS = [
   './index.html',
   './manifest.json',
   './jsQR.js',
+  './qr-scanner.js',
   './konsole.js',
   './konsole-core.js',
   './icon.svg',

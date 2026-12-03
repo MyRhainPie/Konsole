@@ -11,6 +11,7 @@ import {
   touchSavedCartridge,
   upsertSavedCartridge,
 } from './konsole-core.js';
+import { createQrScannerEngine } from './qr-scanner.js';
 
 const DEFAULT_RETICLE = { x: 22, y: 22, width: 56, height: 56 };
 const SVG_NS = 'http://www.w3.org/2000/svg';
@@ -35,6 +36,7 @@ const el = {
   viewport: document.getElementById('scanner-viewport'),
   video: document.getElementById('scanner-video'),
   reticlePath: document.getElementById('reticle-path'),
+  scannerHint: document.getElementById('scanner-hint'),
   cameraFallback: document.getElementById('camera-fallback'),
   cameraMessage: document.getElementById('camera-message'),
   cameraRetry: document.getElementById('btn-camera-retry'),
@@ -49,30 +51,18 @@ const el = {
 
 let activeTab = 'cartridges';
 let savedItems = loadSavedCartridges();
-let activeStream = null;
-let rafId = null;
 let holdTimerId = null;
 let toastTimerId = null;
 let ejectFadeTimerId = null;
-let isLocked = false;
 let isPlaying = false;
 let lastInvalidScan = { value: '', time: 0 };
 let deferredInstallPrompt = null;
-
-// Reusable offscreen canvas with willReadFrequently for smooth jsQR decoding.
-const offscreenCanvas = document.createElement('canvas');
-const offscreenCtx = offscreenCanvas.getContext('2d', { willReadFrequently: true });
-
-function getJsQR() {
-  return typeof globalThis.jsQR === 'function' ? globalThis.jsQR : null;
-}
 
 function showToast(message, tone = 'error') {
   if (!el.toast) return;
   el.toast.textContent = message;
   el.toast.dataset.tone = tone;
   el.toast.classList.remove('hidden', 'k-toast-anim');
-  // Trigger clean stepped entrance animation.
   void el.toast.offsetWidth;
   el.toast.classList.add('k-toast-anim');
   window.clearTimeout(toastTimerId);
@@ -86,6 +76,19 @@ function hideToast() {
   if (el.toast) {
     el.toast.classList.add('hidden');
   }
+}
+
+function setScannerHint(state, hint) {
+  if (!el.scannerHint) return;
+  if (!hint) {
+    el.scannerHint.classList.add('hidden');
+    el.scannerHint.textContent = '';
+    delete el.scannerHint.dataset.state;
+    return;
+  }
+  el.scannerHint.textContent = hint;
+  el.scannerHint.dataset.state = state;
+  el.scannerHint.classList.remove('hidden');
 }
 
 function updateOnlineBanner() {
@@ -230,7 +233,6 @@ function renderCartridges() {
     article.dataset.testid = 'cartridge-card';
     article.dataset.accent = accent;
 
-    // Sibling pixel-style delete button flush inside top grip strip.
     const deleteBtn = document.createElement('button');
     deleteBtn.type = 'button';
     deleteBtn.className = 'k-btn-sm k-cart-del';
@@ -242,7 +244,6 @@ function renderCartridges() {
       renderCartridges();
     });
 
-    // Physical 32-bit cartridge launch surface.
     const playBtn = document.createElement('button');
     playBtn.type = 'button';
     playBtn.className = 'k-cart-play';
@@ -316,28 +317,11 @@ function updateReticle(box, snapped) {
   el.reticlePath.setAttribute('stroke-width', snapped ? '2.4' : '1.8');
 }
 
-function stopCamera() {
-  if (rafId !== null) {
-    window.cancelAnimationFrame(rafId);
-    rafId = null;
-  }
-  if (holdTimerId !== null) {
-    window.clearTimeout(holdTimerId);
-    holdTimerId = null;
-  }
-  isLocked = false;
-
-  if (activeStream) {
-    for (const track of activeStream.getTracks()) {
-      track.stop();
-    }
-    activeStream = null;
-  }
-
-  if (el.video) {
-    el.video.srcObject = null;
-  }
-  updateReticle(DEFAULT_RETICLE, false);
+function snapReticleToLocation(location, frameWidth, frameHeight) {
+  if (!el.viewport || !location || !frameWidth || !frameHeight) return;
+  const rect = el.viewport.getBoundingClientRect();
+  const box = mapQrLocationToViewport(location, frameWidth, frameHeight, rect.width, rect.height);
+  updateReticle(box, true);
 }
 
 function showCameraFallback(message) {
@@ -365,188 +349,88 @@ function handleDecodedUri(rawUri) {
   return true;
 }
 
-function scanVideoFrame() {
-  if (activeTab !== 'scanner' || isPlaying || isLocked || !el.video || !offscreenCtx) {
-    return;
-  }
-
-  const jsQR = getJsQR();
-  if (
-    jsQR &&
-    el.video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA &&
-    el.video.videoWidth > 0 &&
-    el.video.videoHeight > 0
-  ) {
-    const maxDim = 960;
-    const scale = Math.min(1, maxDim / Math.max(el.video.videoWidth, el.video.videoHeight));
-    const width = Math.max(1, Math.round(el.video.videoWidth * scale));
-    const height = Math.max(1, Math.round(el.video.videoHeight * scale));
-
-    if (offscreenCanvas.width !== width || offscreenCanvas.height !== height) {
-      offscreenCanvas.width = width;
-      offscreenCanvas.height = height;
+const scanner = createQrScannerEngine({
+  onStatus(status) {
+    if (status.state === 'confirming' && status.location) {
+      snapReticleToLocation(status.location, status.frameWidth, status.frameHeight);
+    } else if (status.state === 'scanning' || status.state === 'idle') {
+      updateReticle(DEFAULT_RETICLE, false);
     }
-
-    offscreenCtx.drawImage(el.video, 0, 0, width, height);
-    const imageData = offscreenCtx.getImageData(0, 0, width, height);
-    const code = jsQR(imageData.data, imageData.width, imageData.height, {
-      inversionAttempts: 'dontInvert',
-    });
-
-    if (code && code.data) {
-      const parsed = parseHtmlDataUri(code.data);
-      if (!parsed.ok) {
-        const now = Date.now();
-        if (lastInvalidScan.value !== code.data || now - lastInvalidScan.time > 1800) {
-          lastInvalidScan = { value: code.data, time: now };
-          showToast(parsed.message, 'error');
-        }
-      } else {
-        isLocked = true;
-        if (el.viewport && code.location) {
-          const rect = el.viewport.getBoundingClientRect();
-          const box = mapQrLocationToViewport(
-            code.location,
-            width,
-            height,
-            rect.width,
-            rect.height,
-          );
-          updateReticle(box, true);
-        }
-        if (typeof navigator.vibrate === 'function') {
-          navigator.vibrate(40);
-        }
-        const capturedData = code.data;
-        holdTimerId = window.setTimeout(() => {
-          stopCamera();
-          handleDecodedUri(capturedData);
-        }, 200);
-        return;
+    setScannerHint(status.state, status.hint || '');
+  },
+  onDetected(hit) {
+    const parsed = parseHtmlDataUri(hit.data);
+    if (!parsed.ok) {
+      const now = Date.now();
+      if (lastInvalidScan.value !== hit.data || now - lastInvalidScan.time > 1800) {
+        lastInvalidScan = { value: hit.data, time: now };
+        showToast(parsed.message, 'error');
       }
-    }
-  }
-
-  rafId = window.requestAnimationFrame(scanVideoFrame);
-}
-
-async function startCamera() {
-  stopCamera();
-  hideCameraFallback();
-
-  if (!window.isSecureContext) {
-    const err = classifyCameraError(null, false);
-    showCameraFallback(err.message);
-    showToast(err.message, 'error');
-    return;
-  }
-
-  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-    const err = classifyCameraError({ name: 'UnsupportedError' }, true);
-    showCameraFallback(err.message);
-    showToast(err.message, 'error');
-    return;
-  }
-
-  try {
-    const stream = await navigator.mediaDevices.getUserMedia({
-      video: {
-        facingMode: { ideal: 'environment' },
-        width: { ideal: 1280 },
-        height: { ideal: 720 },
-      },
-      audio: false,
-    });
-
-    // Guard against tab switch while permission prompt was open.
-    if (activeTab !== 'scanner' || isPlaying) {
-      for (const track of stream.getTracks()) track.stop();
-      return;
+      return false;
     }
 
-    activeStream = stream;
-    if (el.video) {
-      el.video.srcObject = stream;
-      await el.video.play();
+    snapReticleToLocation(hit.location, hit.frameWidth, hit.frameHeight);
+    setScannerHint('detected', '');
+    if (typeof navigator.vibrate === 'function') {
+      navigator.vibrate(40);
     }
-    rafId = window.requestAnimationFrame(scanVideoFrame);
-  } catch (error) {
-    const classified = classifyCameraError(error, window.isSecureContext);
+
+    const capturedUri = hit.data;
+    window.clearTimeout(holdTimerId);
+    holdTimerId = window.setTimeout(() => {
+      stopScanner();
+      handleDecodedUri(capturedUri);
+    }, 200);
+    return true;
+  },
+  onError(error, isSecureContext) {
+    const classified = classifyCameraError(error, isSecureContext);
+    setScannerHint('error', '');
     showCameraFallback(classified.message);
     showToast(classified.message, 'error');
+  },
+});
+
+function stopScanner() {
+  window.clearTimeout(holdTimerId);
+  holdTimerId = null;
+  scanner.stopCamera();
+  setScannerHint('idle', '');
+  updateReticle(DEFAULT_RETICLE, false);
+}
+
+function startScanner() {
+  hideCameraFallback();
+  updateReticle(DEFAULT_RETICLE, false);
+  if (el.video) {
+    scanner.startCamera(el.video);
   }
 }
 
-async function decodeImageFile(file) {
-  const jsQR = getJsQR();
-  if (!jsQR || !offscreenCtx) {
-    showToast('QR DECODER NOT READY', 'error');
+async function handleImageUpload(file) {
+  const result = await scanner.decodeImageFile(file);
+  if (!result.ok) {
+    if (result.reason === 'DECODER_UNAVAILABLE') {
+      showToast('QR DECODER NOT READY', 'error');
+    } else if (result.reason === 'NO_QR_FOUND') {
+      showToast('NO QR CODE FOUND IN IMAGE', 'error');
+    } else {
+      showToast('COULD NOT READ IMAGE FILE', 'error');
+    }
     return;
   }
 
-  try {
-    let source;
-    let srcWidth = 0;
-    let srcHeight = 0;
-    let cleanup = () => {};
-
-    if (typeof createImageBitmap === 'function') {
-      const bitmap = await createImageBitmap(file);
-      source = bitmap;
-      srcWidth = bitmap.width;
-      srcHeight = bitmap.height;
-      cleanup = () => bitmap.close();
-    } else {
-      const objectUrl = URL.createObjectURL(file);
-      const img = await new Promise((resolve, reject) => {
-        const image = new Image();
-        image.onload = () => resolve(image);
-        image.onerror = () => reject(new Error('Image load failed'));
-        image.src = objectUrl;
-      });
-      source = img;
-      srcWidth = img.naturalWidth || img.width;
-      srcHeight = img.naturalHeight || img.height;
-      cleanup = () => URL.revokeObjectURL(objectUrl);
-    }
-
-    try {
-      const maxDim = 1600;
-      const scale = Math.min(1, maxDim / Math.max(srcWidth, srcHeight));
-      const width = Math.max(1, Math.round(srcWidth * scale));
-      const height = Math.max(1, Math.round(srcHeight * scale));
-
-      offscreenCanvas.width = width;
-      offscreenCanvas.height = height;
-      offscreenCtx.drawImage(source, 0, 0, width, height);
-
-      const imageData = offscreenCtx.getImageData(0, 0, width, height);
-      const code = jsQR(imageData.data, imageData.width, imageData.height, {
-        inversionAttempts: 'attemptBoth',
-      });
-
-      if (!code || !code.data) {
-        showToast('NO QR CODE FOUND IN IMAGE', 'error');
-        return;
-      }
-
-      const parsed = parseHtmlDataUri(code.data);
-      if (!parsed.ok) {
-        showToast(parsed.message, 'error');
-        return;
-      }
-
-      if (typeof navigator.vibrate === 'function') {
-        navigator.vibrate(40);
-      }
-      stopCamera();
-      handleDecodedUri(code.data);
-    } finally {
-      cleanup();
-    }
-  } catch {
-    showToast('COULD NOT READ IMAGE FILE', 'error');
+  const parsed = parseHtmlDataUri(result.data);
+  if (!parsed.ok) {
+    showToast(parsed.message, 'error');
+    return;
   }
+
+  if (typeof navigator.vibrate === 'function') {
+    navigator.vibrate(40);
+  }
+  stopScanner();
+  handleDecodedUri(result.data);
 }
 
 function preventPinch(event) {
@@ -560,7 +444,7 @@ function preventMultiTouch(event) {
 }
 
 function launchPlayer(html, title) {
-  stopCamera();
+  stopScanner();
   isPlaying = true;
   document.body.dataset.state = 'playing';
 
@@ -625,16 +509,16 @@ function setActiveTab(tab) {
   }
 
   if (tab === 'scanner' && !isPlaying) {
-    startCamera();
+    startScanner();
   } else {
-    stopCamera();
+    stopScanner();
   }
 }
 
 // Wire controls
 if (el.tabCartridges) el.tabCartridges.addEventListener('click', () => setActiveTab('cartridges'));
 if (el.tabScanner) el.tabScanner.addEventListener('click', () => setActiveTab('scanner'));
-if (el.cameraRetry) el.cameraRetry.addEventListener('click', startCamera);
+if (el.cameraRetry) el.cameraRetry.addEventListener('click', startScanner);
 if (el.ejectBtn) el.ejectBtn.addEventListener('click', ejectPlayer);
 
 if (el.loadQrBtn && el.qrFileInput) {
@@ -643,7 +527,7 @@ if (el.loadQrBtn && el.qrFileInput) {
     const input = event.target;
     const file = input && input.files ? input.files[0] : null;
     if (input) input.value = '';
-    if (file) decodeImageFile(file);
+    if (file) handleImageUpload(file);
   });
 }
 
@@ -654,19 +538,19 @@ if (el.viewport) {
   el.viewport.addEventListener('drop', (event) => {
     event.preventDefault();
     const file = event.dataTransfer && event.dataTransfer.files ? event.dataTransfer.files[0] : null;
-    if (file) decodeImageFile(file);
+    if (file) handleImageUpload(file);
   });
 }
 
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) {
-    stopCamera();
+    stopScanner();
   } else if (activeTab === 'scanner' && !isPlaying) {
-    startCamera();
+    startScanner();
   }
 });
 
-window.addEventListener('pagehide', stopCamera);
+window.addEventListener('pagehide', () => scanner.dispose());
 window.addEventListener('online', updateOnlineBanner);
 window.addEventListener('offline', updateOnlineBanner);
 window.addEventListener('gesturestart', preventPinch, { passive: false });

@@ -492,6 +492,30 @@
         text-transform: uppercase;
       }
 
+      .k-scanner-hint {
+        position: absolute;
+        right: 10px;
+        bottom: 10px;
+        left: 10px;
+        z-index: 8;
+        padding: 6px 10px;
+        border: 2px solid var(--ink);
+        border-radius: 2px;
+        background-color: rgba(24, 26, 40, 0.92);
+        color: var(--teal);
+        box-shadow: 3px 3px 0 var(--ink);
+        text-align: center;
+        font-size: 11px;
+        font-weight: 700;
+        letter-spacing: 0.08em;
+        text-transform: uppercase;
+        pointer-events: none;
+      }
+
+      .k-scanner-hint[data-state="low-light"] {
+        color: #f6c453;
+      }
+
       /* Pixel Toast Banner */
       .k-toast {
         position: fixed;
@@ -715,6 +739,13 @@
             <svg class="k-reticle" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
               <path id="reticle-path" fill="none" stroke-linecap="square" />
             </svg>
+            <div
+              id="scanner-hint"
+              data-testid="scanner-hint"
+              class="k-scanner-hint hidden"
+              role="status"
+              aria-live="polite"
+            ></div>
             <div id="camera-fallback" class="k-cam-fallback hidden">
               <p id="camera-message" class="k-cam-msg">NO CAMERA FOUND</p>
               <button type="button" id="btn-camera-retry" class="k-btn-sm k-btn-panel">
