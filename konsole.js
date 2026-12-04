@@ -1,5 +1,4 @@
 import {
-  buildReticlePath,
   classifyCameraError,
   formatBytes,
   getCartridgeAccent,
@@ -13,7 +12,8 @@ import {
 } from './konsole-core.js';
 import { createQrScannerEngine } from './qr-scanner.js';
 
-const DEFAULT_RETICLE = { x: 10, y: 14, width: 80, height: 71 };
+// Matches the 60% central reticle crop sent to the Web Worker.
+const DEFAULT_RETICLE = { x: 20, y: 20, width: 60, height: 60 };
 const SVG_NS = 'http://www.w3.org/2000/svg';
 
 // Register relative Service Worker so both root domains and GitHub Pages subpaths work offline.
@@ -35,11 +35,11 @@ const el = {
   tabScanner: document.getElementById('tab-scanner'),
   viewport: document.getElementById('scanner-viewport'),
   video: document.getElementById('scanner-video'),
-  finderOverlays: document.getElementById('finder-overlays'),
-  reticlePath: document.getElementById('reticle-path'),
-  focusRingPath: document.getElementById('focus-ring-path'),
+  overlayCanvas: document.getElementById('scanner-overlay'),
+  torchBtn: document.getElementById('btn-torch'),
   zoomBtn: document.getElementById('btn-zoom'),
   scannerHint: document.getElementById('scanner-hint'),
+  idleOverlay: document.getElementById('scanner-idle-overlay'),
   cameraFallback: document.getElementById('camera-fallback'),
   cameraMessage: document.getElementById('camera-message'),
   cameraRetry: document.getElementById('btn-camera-retry'),
@@ -314,11 +314,142 @@ function renderCartridges() {
   el.viewCartridges.appendChild(grid);
 }
 
+const overlayCtx = el.overlayCanvas ? el.overlayCanvas.getContext('2d') : null;
+let overlayState = {
+  reticle: { ...DEFAULT_RETICLE },
+  snapped: false,
+  finders: [],
+  frameWidth: 0,
+  frameHeight: 0,
+  focusRing: null,
+};
+let wasIdleBeforeHide = false;
+
+function drawCornerBrackets(ctx, x, y, width, height, stroke, lineWidth) {
+  const arm = Math.max(10, Math.min(28, Math.min(width, height) * 0.24));
+  const x2 = x + width;
+  const y2 = y + height;
+
+  ctx.save();
+  ctx.strokeStyle = stroke;
+  ctx.lineWidth = lineWidth;
+  ctx.lineCap = 'square';
+  ctx.beginPath();
+  // Top-left
+  ctx.moveTo(x, y + arm);
+  ctx.lineTo(x, y);
+  ctx.lineTo(x + arm, y);
+  // Top-right
+  ctx.moveTo(x2 - arm, y);
+  ctx.lineTo(x2, y);
+  ctx.lineTo(x2, y + arm);
+  // Bottom-right
+  ctx.moveTo(x2, y2 - arm);
+  ctx.lineTo(x2, y2);
+  ctx.lineTo(x2 - arm, y2);
+  // Bottom-left
+  ctx.moveTo(x + arm, y2);
+  ctx.lineTo(x, y2);
+  ctx.lineTo(x, y2 - arm);
+  ctx.stroke();
+  ctx.restore();
+}
+
+function syncOverlayCanvasSize() {
+  if (!el.overlayCanvas || !el.viewport) return false;
+  const rect = el.viewport.getBoundingClientRect();
+  if (!rect.width || !rect.height) return false;
+  const dpr = Math.min(3, window.devicePixelRatio || 1);
+  const targetW = Math.max(1, Math.round(rect.width * dpr));
+  const targetH = Math.max(1, Math.round(rect.height * dpr));
+  if (el.overlayCanvas.width !== targetW || el.overlayCanvas.height !== targetH) {
+    el.overlayCanvas.width = targetW;
+    el.overlayCanvas.height = targetH;
+  }
+  return true;
+}
+
+function redrawScannerOverlay() {
+  if (!el.overlayCanvas || !overlayCtx || !el.viewport) return;
+  if (!syncOverlayCanvasSize()) return;
+
+  const rect = el.viewport.getBoundingClientRect();
+  const w = rect.width;
+  const h = rect.height;
+  const dpr = el.overlayCanvas.width / w;
+
+  overlayCtx.save();
+  overlayCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  overlayCtx.clearRect(0, 0, w, h);
+
+  // Subtle dark border mask outside the active 60% scan zone when idle
+  if (!overlayState.snapped) {
+    const rx = (DEFAULT_RETICLE.x / 100) * w;
+    const ry = (DEFAULT_RETICLE.y / 100) * h;
+    const rw = (DEFAULT_RETICLE.width / 100) * w;
+    const rh = (DEFAULT_RETICLE.height / 100) * h;
+    overlayCtx.fillStyle = 'rgba(12, 13, 22, 0.32)';
+    overlayCtx.fillRect(0, 0, w, ry);
+    overlayCtx.fillRect(0, ry + rh, w, Math.max(0, h - (ry + rh)));
+    overlayCtx.fillRect(0, ry, rx, rh);
+    overlayCtx.fillRect(rx + rw, ry, Math.max(0, w - (rx + rw)), rh);
+  }
+
+  // Draw live finder-pattern corner boxes mapped via object-fit: cover
+  const { finders, frameWidth, frameHeight } = overlayState;
+  el.overlayCanvas.dataset.finderCount = String(Array.isArray(finders) ? finders.length : 0);
+  if (Array.isArray(finders) && finders.length > 0 && frameWidth > 0 && frameHeight > 0) {
+    const scale = Math.max(w / frameWidth, h / frameHeight);
+    const offsetX = (frameWidth * scale - w) / 2;
+    const offsetY = (frameHeight * scale - h) / 2;
+    const stroke = finders.length >= 3 ? '#4fd1c5' : '#f6c453';
+
+    for (const f of finders) {
+      const cx = f.x * scale - offsetX;
+      const cy = f.y * scale - offsetY;
+      const half = Math.max(8, Math.min(34, ((f.size || 24) * scale) / 2));
+      const bx = Math.max(2, Math.min(w - half * 2 - 2, cx - half));
+      const by = Math.max(2, Math.min(h - half * 2 - 2, cy - half));
+
+      overlayCtx.fillStyle = 'rgba(79, 209, 197, 0.14)';
+      overlayCtx.fillRect(bx, by, half * 2, half * 2);
+      overlayCtx.strokeStyle = stroke;
+      overlayCtx.lineWidth = 2;
+      overlayCtx.strokeRect(bx, by, half * 2, half * 2);
+    }
+  }
+
+  // Draw main reticle brackets (snapped teal on lock, crisp off-white while scanning)
+  const rx = (overlayState.reticle.x / 100) * w;
+  const ry = (overlayState.reticle.y / 100) * h;
+  const rw = (overlayState.reticle.width / 100) * w;
+  const rh = (overlayState.reticle.height / 100) * h;
+  el.overlayCanvas.dataset.reticleSnapped = String(overlayState.snapped);
+  drawCornerBrackets(
+    overlayCtx,
+    rx,
+    ry,
+    rw,
+    rh,
+    overlayState.snapped ? '#4fd1c5' : 'rgba(244, 244, 248, 0.85)',
+    overlayState.snapped ? 3.5 : 2.5,
+  );
+
+  // Draw transient tap-to-focus ring
+  if (overlayState.focusRing) {
+    const size = Math.min(w, h) * 0.18;
+    const fx = Math.max(size / 2 + 4, Math.min(w - size / 2 - 4, overlayState.focusRing.nx * w));
+    const fy = Math.max(size / 2 + 4, Math.min(h - size / 2 - 4, overlayState.focusRing.ny * h));
+    drawCornerBrackets(overlayCtx, fx - size / 2, fy - size / 2, size, size, '#4fd1c5', 2.5);
+  }
+
+  overlayCtx.restore();
+}
+
 function updateReticle(box, snapped) {
-  if (!el.reticlePath) return;
-  el.reticlePath.setAttribute('d', buildReticlePath(box));
-  el.reticlePath.setAttribute('stroke', snapped ? '#4fd1c5' : 'rgba(244, 244, 248, 0.78)');
-  el.reticlePath.setAttribute('stroke-width', snapped ? '2.4' : '1.8');
+  overlayState.reticle = box;
+  overlayState.snapped = Boolean(snapped);
+  redrawScannerOverlay();
 }
 
 function snapReticleToLocation(location, frameWidth, frameHeight) {
@@ -329,56 +460,39 @@ function snapReticleToLocation(location, frameWidth, frameHeight) {
 }
 
 function showFocusRingAt(nx, ny) {
-  if (!el.focusRingPath) return;
-  const size = 18;
-  const cx = Math.max(size / 2 + 2, Math.min(100 - size / 2 - 2, nx * 100));
-  const cy = Math.max(size / 2 + 2, Math.min(100 - size / 2 - 2, ny * 100));
-  el.focusRingPath.setAttribute(
-    'd',
-    buildReticlePath({ x: cx - size / 2, y: cy - size / 2, width: size, height: size }),
-  );
-  el.focusRingPath.setAttribute('opacity', '1');
+  overlayState.focusRing = { nx, ny };
+  redrawScannerOverlay();
   window.clearTimeout(focusRingTimerId);
   focusRingTimerId = window.setTimeout(() => {
-    if (el.focusRingPath) el.focusRingPath.setAttribute('opacity', '0');
+    overlayState.focusRing = null;
+    redrawScannerOverlay();
   }, 550);
 }
 
 function renderFinderOverlays(finders, frameWidth, frameHeight) {
-  if (!el.finderOverlays) return;
-  el.finderOverlays.textContent = '';
-  if (!Array.isArray(finders) || finders.length === 0 || !el.viewport || !frameWidth || !frameHeight) {
-    return;
-  }
+  overlayState.finders = Array.isArray(finders) ? finders : [];
+  overlayState.frameWidth = frameWidth || 0;
+  overlayState.frameHeight = frameHeight || 0;
+  redrawScannerOverlay();
+}
 
-  const rect = el.viewport.getBoundingClientRect();
-  if (!rect.width || !rect.height) return;
+function hideIdleOverlay() {
+  if (el.idleOverlay) el.idleOverlay.classList.add('hidden');
+}
 
-  const scale = Math.max(rect.width / frameWidth, rect.height / frameHeight);
-  const offsetX = (frameWidth * scale - rect.width) / 2;
-  const offsetY = (frameHeight * scale - rect.height) / 2;
-
-  for (const f of finders) {
-    const cx = ((f.x * scale - offsetX) / rect.width) * 100;
-    const cy = ((f.y * scale - offsetY) / rect.height) * 100;
-    const half = Math.max(3, Math.min(12, (((f.size || 24) * scale) / rect.width) * 50));
-
-    const box = document.createElementNS(SVG_NS, 'rect');
-    box.setAttribute('x', String(Math.max(1, Math.min(99 - half * 2, cx - half)).toFixed(2)));
-    box.setAttribute('y', String(Math.max(1, Math.min(99 - half * 2, cy - half)).toFixed(2)));
-    box.setAttribute('width', String((half * 2).toFixed(2)));
-    box.setAttribute('height', String((half * 2).toFixed(2)));
-    box.setAttribute('fill', 'rgba(79, 209, 197, 0.14)');
-    box.setAttribute('stroke', finders.length >= 3 ? '#4fd1c5' : '#f6c453');
-    box.setAttribute('stroke-width', '1.6');
-    el.finderOverlays.appendChild(box);
-  }
+function showIdleOverlay() {
+  if (el.idleOverlay) el.idleOverlay.classList.remove('hidden');
+  if (el.zoomBtn) el.zoomBtn.classList.add('hidden');
+  if (el.torchBtn) el.torchBtn.classList.add('hidden');
+  setScannerHint('idle-paused', '');
 }
 
 function showCameraFallback(message) {
+  hideIdleOverlay();
   if (el.cameraMessage) el.cameraMessage.textContent = message;
   if (el.cameraFallback) el.cameraFallback.classList.remove('hidden');
   if (el.zoomBtn) el.zoomBtn.classList.add('hidden');
+  if (el.torchBtn) el.torchBtn.classList.add('hidden');
 }
 
 function hideCameraFallback() {
@@ -411,19 +525,29 @@ const scanner = createQrScannerEngine({
     }
     setScannerHint(status.state, status.hint || '');
   },
-  onZoomChange(zState) {
+  onHardwareChange(hw) {
+    const canShowControls =
+      activeTab === 'scanner' &&
+      !isPlaying &&
+      (!el.cameraFallback || el.cameraFallback.classList.contains('hidden')) &&
+      (!el.idleOverlay || el.idleOverlay.classList.contains('hidden'));
+
     if (el.zoomBtn) {
-      el.zoomBtn.textContent = `${zState.zoom.toFixed(1)}×`;
-      const showBtn =
-        activeTab === 'scanner' &&
-        !isPlaying &&
-        (!el.cameraFallback || el.cameraFallback.classList.contains('hidden'));
-      el.zoomBtn.classList.toggle('hidden', !showBtn);
+      const showZoom = canShowControls && hw.zoomSupported;
+      el.zoomBtn.textContent = `${hw.zoom.toFixed(1)}×`;
+      el.zoomBtn.classList.toggle('hidden', !showZoom);
     }
-    if (el.video) {
-      const cssScale = zState.mode === 'digital' ? zState.zoom : 1;
-      el.video.style.transform = cssScale > 1.01 ? `scale(${cssScale})` : '';
+
+    if (el.torchBtn) {
+      const showTorch = canShowControls && hw.torchSupported;
+      el.torchBtn.setAttribute('aria-pressed', String(Boolean(hw.torchEnabled)));
+      el.torchBtn.classList.toggle('hidden', !showTorch);
     }
+  },
+  onIdlePause() {
+    renderFinderOverlays([], 0, 0);
+    updateReticle(DEFAULT_RETICLE, false);
+    showIdleOverlay();
   },
   onDetected(hit) {
     const parsed = parseHtmlDataUri(hit.data);
@@ -464,8 +588,13 @@ function stopScanner() {
   holdTimerId = null;
   window.clearTimeout(focusRingTimerId);
   focusRingTimerId = null;
-  if (el.focusRingPath) el.focusRingPath.setAttribute('opacity', '0');
+  overlayState.focusRing = null;
   if (el.zoomBtn) el.zoomBtn.classList.add('hidden');
+  if (el.torchBtn) {
+    el.torchBtn.classList.add('hidden');
+    el.torchBtn.setAttribute('aria-pressed', 'false');
+  }
+  hideIdleOverlay();
   renderFinderOverlays([], 0, 0);
   scanner.stopCamera();
   setScannerHint('idle', '');
@@ -474,6 +603,9 @@ function stopScanner() {
 
 function startScanner() {
   hideCameraFallback();
+  hideIdleOverlay();
+  wasIdleBeforeHide = false;
+  syncOverlayCanvasSize();
   updateReticle(DEFAULT_RETICLE, false);
   if (el.video) {
     scanner.startCamera(el.video);
@@ -607,7 +739,21 @@ if (el.loadQrBtn && el.qrFileInput) {
 if (el.zoomBtn) {
   el.zoomBtn.addEventListener('click', (event) => {
     event.stopPropagation();
-    scanner.cycleZoom();
+    scanner.toggleZoom();
+  });
+}
+
+if (el.torchBtn) {
+  el.torchBtn.addEventListener('click', (event) => {
+    event.stopPropagation();
+    scanner.toggleTorch();
+  });
+}
+
+if (el.idleOverlay) {
+  el.idleOverlay.addEventListener('click', (event) => {
+    event.stopPropagation();
+    startScanner();
   });
 }
 
@@ -618,11 +764,11 @@ if (el.viewport) {
   el.viewport.addEventListener(
     'touchstart',
     (event) => {
-      if (event.touches.length === 2) {
+      if (event.touches.length === 2 && scanner.getHardwareState().zoomSupported) {
         const dx = event.touches[0].clientX - event.touches[1].clientX;
         const dy = event.touches[0].clientY - event.touches[1].clientY;
         pinchStartDist = Math.hypot(dx, dy);
-        pinchStartZoom = scanner.getZoomState().zoom;
+        pinchStartZoom = scanner.getHardwareState().zoom;
       }
     },
     { passive: true },
@@ -631,29 +777,30 @@ if (el.viewport) {
   el.viewport.addEventListener(
     'touchmove',
     (event) => {
-      if (event.touches.length === 2 && pinchStartDist > 0) {
+      if (event.touches.length === 2 && pinchStartDist > 0 && scanner.getHardwareState().zoomSupported) {
         event.preventDefault();
         const dx = event.touches[0].clientX - event.touches[1].clientX;
         const dy = event.touches[0].clientY - event.touches[1].clientY;
         const dist = Math.hypot(dx, dy);
         const targetZoom = pinchStartZoom * (dist / pinchStartDist);
-        scanner.setZoom(targetZoom, { userInitiated: true });
+        scanner.setZoom(targetZoom);
       }
     },
     { passive: false },
   );
 
-  el.viewport.addEventListener('dblclick', (event) => {
-    if (event.target === el.zoomBtn) return;
-    if (activeTab !== 'scanner' || isPlaying) return;
-    if (el.cameraFallback && !el.cameraFallback.classList.contains('hidden')) return;
-    scanner.cycleZoom();
-  });
-
   el.viewport.addEventListener('click', (event) => {
-    if (event.target === el.zoomBtn) return;
+    const target = event.target;
+    if (
+      (el.zoomBtn && el.zoomBtn.contains(target)) ||
+      (el.torchBtn && el.torchBtn.contains(target)) ||
+      (el.idleOverlay && el.idleOverlay.contains(target))
+    ) {
+      return;
+    }
     if (activeTab !== 'scanner' || isPlaying) return;
     if (el.cameraFallback && !el.cameraFallback.classList.contains('hidden')) return;
+    if (el.idleOverlay && !el.idleOverlay.classList.contains('hidden')) return;
     const rect = el.viewport.getBoundingClientRect();
     if (!rect.width || !rect.height) return;
     const nx = Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width));
@@ -671,11 +818,30 @@ if (el.viewport) {
   });
 }
 
+function handleViewportLayoutChange() {
+  if (activeTab === 'scanner' && !isPlaying) {
+    window.requestAnimationFrame(() => {
+      redrawScannerOverlay();
+    });
+  }
+}
+
+window.addEventListener('resize', handleViewportLayoutChange);
+window.addEventListener('orientationchange', handleViewportLayoutChange);
+if (window.screen && window.screen.orientation && typeof window.screen.orientation.addEventListener === 'function') {
+  window.screen.orientation.addEventListener('change', handleViewportLayoutChange);
+}
+
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) {
+    wasIdleBeforeHide = scanner.isIdlePaused();
     stopScanner();
   } else if (activeTab === 'scanner' && !isPlaying) {
-    startScanner();
+    if (wasIdleBeforeHide) {
+      showIdleOverlay();
+    } else {
+      startScanner();
+    }
   }
 });
 

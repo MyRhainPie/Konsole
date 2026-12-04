@@ -469,7 +469,8 @@
         transition: stroke 120ms ease-out;
       }
 
-      .k-cam-fallback {
+      .k-cam-fallback,
+      .k-idle-overlay {
         position: absolute;
         inset: 0;
         z-index: 10;
@@ -477,10 +478,28 @@
         flex-direction: column;
         align-items: center;
         justify-content: center;
-        gap: 14px;
+        gap: 12px;
         padding: 20px;
         text-align: center;
         background-color: #10121e;
+      }
+
+      .k-idle-overlay {
+        background-color: rgba(16, 18, 30, 0.94);
+        cursor: pointer;
+        border: 0;
+        width: 100%;
+        height: 100%;
+        font-family: inherit;
+      }
+
+      .k-idle-title {
+        margin: 0;
+        font-size: 12px;
+        font-weight: 700;
+        letter-spacing: 0.14em;
+        color: var(--text);
+        text-transform: uppercase;
       }
 
       .k-cam-msg {
@@ -518,26 +537,57 @@
         color: #f6c453;
       }
 
-      .k-zoom-btn {
+      .k-hw-controls {
         position: absolute;
         top: 8px;
         right: 8px;
         z-index: 9;
+        display: flex;
+        align-items: center;
+        gap: 6px;
+      }
+
+      .k-hw-btn {
         min-height: 28px;
         padding: 3px 9px;
         background-color: rgba(24, 26, 40, 0.9);
         color: var(--teal);
         font-size: 11px;
         letter-spacing: 0.08em;
+        transition: transform 80ms steps(2), box-shadow 80ms steps(2);
       }
 
-      .k-zoom-btn:hover {
+      .k-hw-btn:hover {
         background-color: var(--panel);
       }
 
-      .k-viewport video {
-        transform-origin: center center;
-        transition: transform 120ms ease-out;
+      .k-hw-btn[aria-pressed="true"] {
+        background-color: var(--teal);
+        color: var(--ink);
+      }
+
+      .k-hw-btn[aria-pressed="true"]:hover {
+        background-color: var(--teal-hover);
+      }
+
+      @media (orientation: landscape) and (max-height: 540px) {
+        .k-scanner-wrap {
+          max-width: 560px;
+          flex-direction: row;
+          align-items: center;
+          justify-content: center;
+          gap: 16px;
+        }
+
+        .k-bezel {
+          width: min(240px, calc(100dvh - 148px));
+          flex-shrink: 0;
+        }
+
+        .k-scanner-wrap > .k-full {
+          width: auto;
+          min-width: 190px;
+        }
       }
 
       /* Pixel Toast Banner */
@@ -760,28 +810,38 @@
         <div class="k-panel k-bezel">
           <div id="scanner-viewport" class="k-viewport">
             <video id="scanner-video" autoplay muted playsinline></video>
-            <svg class="k-reticle" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
-              <g id="finder-overlays" data-testid="finder-overlays"></g>
-              <path id="reticle-path" fill="none" stroke-linecap="square" />
-              <path
-                id="focus-ring-path"
-                data-testid="focus-ring"
-                fill="none"
-                stroke="#4fd1c5"
-                stroke-width="2"
-                stroke-linecap="square"
-                opacity="0"
-              />
-            </svg>
-            <button
-              type="button"
-              id="btn-zoom"
-              data-testid="zoom-button"
-              aria-label="Cycle camera zoom"
-              class="k-btn-sm k-zoom-btn k-tabular hidden"
-            >
-              1.0×
-            </button>
+            <canvas
+              id="scanner-overlay"
+              data-testid="scanner-overlay"
+              data-finder-count="0"
+              data-reticle-snapped="false"
+              class="k-reticle"
+              aria-hidden="true"
+            ></canvas>
+            <div class="k-hw-controls">
+              <button
+                type="button"
+                id="btn-torch"
+                data-testid="torch-button"
+                aria-label="Toggle flashlight"
+                aria-pressed="false"
+                class="k-btn-sm k-hw-btn hidden"
+              >
+                <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true">
+                  <path d="M13 2 4 14h7l-1 8 9-12h-7l1-8z" />
+                </svg>
+                <span>FLASH</span>
+              </button>
+              <button
+                type="button"
+                id="btn-zoom"
+                data-testid="zoom-button"
+                aria-label="Toggle camera zoom"
+                class="k-btn-sm k-hw-btn k-tabular hidden"
+              >
+                1.5×
+              </button>
+            </div>
             <div
               id="scanner-hint"
               data-testid="scanner-hint"
@@ -789,6 +849,15 @@
               role="status"
               aria-live="polite"
             ></div>
+            <button
+              type="button"
+              id="scanner-idle-overlay"
+              data-testid="idle-resume-overlay"
+              class="k-idle-overlay hidden"
+            >
+              <span class="k-idle-title">CAMERA PAUSED</span>
+              <span class="k-btn-sm k-btn-teal">TAP TO RESUME</span>
+            </button>
             <div id="camera-fallback" class="k-cam-fallback hidden">
               <p id="camera-message" class="k-cam-msg">NO CAMERA FOUND</p>
               <button type="button" id="btn-camera-retry" class="k-btn-sm k-btn-panel">

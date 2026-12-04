@@ -1,4 +1,4 @@
-const CACHE_NAME = 'konsole-32bit-v7';
+const CACHE_NAME = 'konsole-32bit-v8';
 
 // Zero external CDNs: precache all local app assets and local jsQR.js using
 // relative URLs resolved against registration scope (works on GitHub Pages

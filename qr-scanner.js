@@ -1,35 +1,35 @@
 /**
- * High-density & large-surface QR scanner controller.
+ * Mobile-optimized offline QR scanner controller (iOS Safari & Android Chrome).
  * Features:
- * - Full-frame multi-scale pyramid CV pipeline running off-thread in qr-worker.js
- * - Frame-dropping backpressure (zero queue buildup, 60fps UI)
- * - 1080p/4K high-res capture with safe fallback
- * - Continuous autofocus (CAF), tap-to-focus/meter, automatic EV anti-glare compensation
- * - Pinch-to-zoom, tap-to-zoom, and automatic digital/optical zoom on distant finders
- * - Temporal multi-frame voting and EMA finder-pattern corner tracking
- * - High-resolution multi-pass photo library import
+ * - Dedicated background Web Worker (qr-worker.js) with Transferable ArrayBuffers
+ * - Strict busy-flag backpressure so frames never queue up on budget phones
+ * - 60% central reticle crop before worker transfer to slash pixel workload & boost dense QR reads
+ * - Capped 1280x720 rear-camera constraints to prevent 4K thermal throttling and RAM spikes
+ * - Hardware-capability detection: 1x/2x zoom toggle (defaulting to 1.5x) & torch toggle,
+ *   cleanly hidden on unsupported devices (such as iOS Safari)
+ * - 45-second idle timeout that stops camera tracks to protect battery and prevent overheating
+ * - High-resolution multi-pass Photo Library import fallback
  */
 import {
   analyzeFramePipeline,
-  computeAutoZoomStep,
   computeEvAdjustment,
   TemporalFrameAggregator,
 } from './qr-cv.js';
 
 export const DEFAULT_SCAN_CONFIG = {
-  fullFrameMaxWidth: 1280,
+  reticleCropRatio: 0.6,
+  workerMaxCropDim: 640,
   galleryMaxOriginalDim: 2200,
   scanIntervalMs: 140,
   confirmWindowMs: 1500,
   refocusCooldownMs: 4000,
   evCooldownMs: 1600,
-  autoZoomCooldownMs: 900,
-  minDigitalZoom: 1,
-  maxDigitalZoom: 4,
-  idealVideoWidth: 1920,
-  idealVideoHeight: 1080,
-  maxVideoWidth: 3840,
-  maxVideoHeight: 2160,
+  idleTimeoutMs: 45000,
+  preferredInitialZoom: 1.5,
+  idealVideoWidth: 1280,
+  idealVideoHeight: 720,
+  maxVideoWidth: 1280,
+  maxVideoHeight: 720,
 };
 
 /**
@@ -196,9 +196,27 @@ export function remapLocationToSource(location, srcX, srcY, srcW, srcH, canvasW,
 }
 
 /**
- * Computes centered crop rectangle for a given zoom/crop ratio.
+ * Maps finder pattern detections from a cropped/scaled worker canvas back into source video coords.
  */
-export function computeCenterCropRect(sourceWidth, sourceHeight, cropRatio = 0.62) {
+export function remapFindersToSource(finders, srcX, srcY, srcW, srcH, canvasW, canvasH) {
+  if (!Array.isArray(finders) || finders.length === 0 || !canvasW || !canvasH) return [];
+  const sx = srcW / canvasW;
+  const sy = srcH / canvasH;
+  const scaleAvg = (sx + sy) / 2;
+
+  return finders.map((f) => ({
+    x: Number((srcX + f.x * sx).toFixed(2)),
+    y: Number((srcY + f.y * sy).toFixed(2)),
+    size: Number(((f.size || 24) * scaleAvg).toFixed(2)),
+    moduleSize: Number(((f.moduleSize || 3) * scaleAvg).toFixed(2)),
+    count: f.count || 1,
+  }));
+}
+
+/**
+ * Computes centered square crop rectangle using a fraction (default 60%) of the shortest side.
+ */
+export function computeCenterCropRect(sourceWidth, sourceHeight, cropRatio = DEFAULT_SCAN_CONFIG.reticleCropRatio) {
   const minSide = Math.min(sourceWidth, sourceHeight);
   const size = Math.max(1, Math.round(minSide * cropRatio));
   const x = Math.max(0, Math.round((sourceWidth - size) / 2));
@@ -207,15 +225,55 @@ export function computeCenterCropRect(sourceWidth, sourceHeight, cropRatio = 0.6
 }
 
 /**
- * Computes full-aspect digital zoom crop rectangle inside a source video frame.
+ * Inspects MediaStreamTrack capabilities to determine hardware zoom and torch support.
+ * Returns cleanly disabled flags on browsers without hardware controls (such as iOS Safari).
  */
-export function computeDigitalZoomRect(sourceWidth, sourceHeight, zoomFactor = 1) {
-  const z = Math.max(1, zoomFactor);
-  const width = Math.max(1, Math.round(sourceWidth / z));
-  const height = Math.max(1, Math.round(sourceHeight / z));
-  const x = Math.max(0, Math.round((sourceWidth - width) / 2));
-  const y = Math.max(0, Math.round((sourceHeight - height) / 2));
-  return { x, y, width, height };
+export function detectCameraHardwareControls(capabilities, preferredInitialZoom = DEFAULT_SCAN_CONFIG.preferredInitialZoom) {
+  const caps = capabilities && typeof capabilities === 'object' ? capabilities : {};
+
+  let zoomSupported = false;
+  let minZoom = 1;
+  let maxZoom = 1;
+  let defaultZoom = 1;
+  let zoomStep = 0.1;
+
+  if (caps.zoom && typeof caps.zoom === 'object') {
+    const rawMin = typeof caps.zoom.min === 'number' && Number.isFinite(caps.zoom.min) ? caps.zoom.min : 1;
+    const rawMax = typeof caps.zoom.max === 'number' && Number.isFinite(caps.zoom.max) ? caps.zoom.max : 1;
+    if (rawMax > rawMin && rawMax > 1.05) {
+      zoomSupported = true;
+      minZoom = Math.max(1, rawMin);
+      maxZoom = Math.min(6, rawMax);
+      zoomStep = typeof caps.zoom.step === 'number' && caps.zoom.step > 0 ? caps.zoom.step : 0.1;
+      if (preferredInitialZoom >= minZoom && preferredInitialZoom <= maxZoom) {
+        defaultZoom = Number(preferredInitialZoom.toFixed(2));
+      } else {
+        defaultZoom = Number(minZoom.toFixed(2));
+      }
+    }
+  }
+
+  const torchSupported = caps.torch === true;
+
+  return {
+    zoomSupported,
+    minZoom,
+    maxZoom,
+    defaultZoom,
+    zoomStep,
+    torchSupported,
+  };
+}
+
+/**
+ * Computes the next zoom target for a compact 1x / 2x toggle button.
+ */
+export function getNextToggleZoom(currentZoom, minZoom, maxZoom) {
+  const low = Number(Math.max(1, minZoom).toFixed(2));
+  const high = Number(Math.min(maxZoom, 2).toFixed(2));
+  if (high <= low + 0.05) return low;
+  // If currently at 1x or default 1.5x (below 1.85x), toggle up to 2x; otherwise return to 1x.
+  return currentZoom < Math.min(high - 0.15, 1.85) ? high : low;
 }
 
 /**
@@ -264,8 +322,7 @@ export class ScanStabilityTracker {
 }
 
 /**
- * Builds high-resolution rear-camera getUserMedia constraints (1080p ideal, up to 4K)
- * with continuous autofocus tuned for far-field/macro transitions.
+ * Builds mobile-friendly rear-camera constraints capped at 1280x720 to avoid 4K battery/RAM drain.
  */
 export function buildCameraConstraints(config = DEFAULT_SCAN_CONFIG) {
   return {
@@ -381,9 +438,12 @@ export function decodeWithFallbackPasses(jsQR, srcRgba, width, height, buffers) 
 }
 
 /**
- * Creates a reusable, non-blocking QR scanner engine backed by qr-worker.js with
- * frame-dropping backpressure, full-frame multi-scale pyramid analysis, optical/digital zoom,
- * EV anti-glare control, tap-to-focus/meter, and real-time finder-pattern guidance.
+ * Creates a mobile-optimized QR scanner engine with:
+ * - Off-thread Web Worker (qr-worker.js) using Transferable ArrayBuffers + busy flag
+ * - 60% central reticle crop for >50% pixel reduction on live mobile streams
+ * - Capped 1280x720 camera constraints
+ * - Hardware-only zoom (1.5x default + 1x/2x toggle) & torch toggle
+ * - 45-second idle timeout to pause camera tracks and protect mobile battery
  */
 export function createQrScannerEngine(options = {}) {
   const config = { ...DEFAULT_SCAN_CONFIG, ...(options.config || {}) };
@@ -392,7 +452,9 @@ export function createQrScannerEngine(options = {}) {
   const onStatus = typeof options.onStatus === 'function' ? options.onStatus : () => {};
   const onDetected = typeof options.onDetected === 'function' ? options.onDetected : () => {};
   const onError = typeof options.onError === 'function' ? options.onError : () => {};
-  const onZoomChange = typeof options.onZoomChange === 'function' ? options.onZoomChange : () => {};
+  const onHardwareChange =
+    typeof options.onHardwareChange === 'function' ? options.onHardwareChange : () => {};
+  const onIdlePause = typeof options.onIdlePause === 'function' ? options.onIdlePause : () => {};
 
   const captureCanvas = document.createElement('canvas');
   const captureCtx = captureCanvas.getContext('2d', { willReadFrequently: true });
@@ -402,30 +464,97 @@ export function createQrScannerEngine(options = {}) {
   let stream = null;
   let rafId = null;
   let refocusResetTimerId = null;
+  let idleTimerId = null;
   let isRunning = false;
   let isPaused = false;
+  let isIdlePaused = false;
   let lastDispatchTs = 0;
   let lastRefocusTs = 0;
   let lastEvTs = 0;
-  let lastAutoZoomTs = 0;
   let focusingUntilTs = 0;
   let consecutiveMisses = 0;
   let startToken = 0;
 
-  // Camera zoom & EV state
+  // Hardware camera controls (only active when supported by track.getCapabilities())
+  let hardwareControls = {
+    zoomSupported: false,
+    minZoom: 1,
+    maxZoom: 1,
+    defaultZoom: 1,
+    zoomStep: 0.1,
+    torchSupported: false,
+  };
   let zoomLevel = 1;
-  let minZoom = 1;
-  let maxZoom = config.maxDigitalZoom;
-  let zoomMode = 'digital';
+  let torchEnabled = false;
   let currentEv = 0;
-  let userManualZoomUntilTs = 0;
 
-  // Background Web Worker with frame-dropping backpressure
+  // Active crop metadata for mapping worker results back to full video frame coordinates
+  let activeCropMeta = { srcX: 0, srcY: 0, srcW: 1, srcH: 1, cropW: 1, cropH: 1, videoW: 1, videoH: 1 };
+
+  // Dedicated Web Worker with Transferable ArrayBuffers & busy-flag backpressure
   let worker = null;
   let workerDisabled = false;
   let workerBusy = false;
   let nextJobId = 1;
   const pendingPhotoJobs = new Map();
+
+  function emitHardwareState() {
+    onHardwareChange({
+      zoomSupported: hardwareControls.zoomSupported,
+      zoom: Number(zoomLevel.toFixed(2)),
+      minZoom: hardwareControls.minZoom,
+      maxZoom: hardwareControls.maxZoom,
+      torchSupported: hardwareControls.torchSupported,
+      torchEnabled,
+    });
+  }
+
+  function clearIdleTimer() {
+    if (idleTimerId !== null) {
+      window.clearTimeout(idleTimerId);
+      idleTimerId = null;
+    }
+  }
+
+  function armIdleTimer() {
+    clearIdleTimer();
+    const timeoutMs = config.idleTimeoutMs;
+    if (!isRunning || isPaused || !timeoutMs || timeoutMs <= 0) return;
+
+    idleTimerId = window.setTimeout(() => {
+      idleTimerId = null;
+      if (!isRunning || isPaused) return;
+      pauseForIdle();
+    }, timeoutMs);
+  }
+
+  function resetIdleTimer() {
+    if (isRunning && !isPaused) {
+      armIdleTimer();
+    }
+  }
+
+  function pauseForIdle() {
+    isRunning = false;
+    isPaused = true;
+    isIdlePaused = true;
+    workerBusy = false;
+    clearIdleTimer();
+    if (rafId !== null) {
+      window.cancelAnimationFrame(rafId);
+      rafId = null;
+    }
+    if (refocusResetTimerId !== null) {
+      window.clearTimeout(refocusResetTimerId);
+      refocusResetTimerId = null;
+    }
+    stopTracks();
+    aggregator.reset();
+    torchEnabled = false;
+    emitHardwareState();
+    onStatus({ state: 'idle-paused', hint: '', finders: [] });
+    onIdlePause();
+  }
 
   function ensureWorker() {
     if (workerDisabled || typeof Worker !== 'function') return null;
@@ -447,7 +576,7 @@ export function createQrScannerEngine(options = {}) {
         workerBusy = false;
         if (!isRunning || isPaused) return;
         if (msg.ok && msg.result) {
-          handleLiveAnalysisResult(msg.result);
+          handleLiveAnalysisResult(msg.result, activeCropMeta);
         }
       });
 
@@ -494,47 +623,59 @@ export function createQrScannerEngine(options = {}) {
     }
   }
 
-  function emitZoomState() {
-    onZoomChange({
-      zoom: Number(zoomLevel.toFixed(2)),
-      minZoom,
-      maxZoom,
-      mode: zoomMode,
-    });
-  }
-
-  async function setZoom(targetZoom, { userInitiated = false } = {}) {
-    const clamped = Number(Math.max(minZoom, Math.min(maxZoom, targetZoom)).toFixed(2));
-    if (userInitiated) {
-      userManualZoomUntilTs = Date.now() + 6000;
-    }
+  async function setZoom(targetZoom) {
+    if (!hardwareControls.zoomSupported) return zoomLevel;
+    const clamped = Number(
+      Math.max(hardwareControls.minZoom, Math.min(hardwareControls.maxZoom, targetZoom)).toFixed(2),
+    );
+    resetIdleTimer();
     if (Math.abs(clamped - zoomLevel) < 0.02) return zoomLevel;
 
-    zoomLevel = clamped;
-    if (zoomMode === 'hardware') {
-      const track = getActiveTrack();
-      if (track && typeof track.applyConstraints === 'function') {
-        try {
-          await track.applyConstraints({ advanced: [{ zoom: clamped }] });
-        } catch {
-          zoomMode = 'digital';
-        }
-      }
-    }
+    const track = getActiveTrack();
+    if (!track || typeof track.applyConstraints !== 'function') return zoomLevel;
 
-    emitZoomState();
+    try {
+      await track.applyConstraints({ advanced: [{ zoom: clamped }] });
+      zoomLevel = clamped;
+      emitHardwareState();
+    } catch {
+      // Ignore unsupported hardware zoom values.
+    }
     return zoomLevel;
   }
 
-  function cycleZoom() {
-    const steps = [1, 2, 3].filter((z) => z <= maxZoom);
-    if (steps.length === 0) return setZoom(1, { userInitiated: true });
-    const next = steps.find((z) => z > zoomLevel + 0.15) ?? steps[0];
-    return setZoom(next, { userInitiated: true });
+  function toggleZoom() {
+    if (!hardwareControls.zoomSupported) return Promise.resolve(zoomLevel);
+    const next = getNextToggleZoom(zoomLevel, hardwareControls.minZoom, hardwareControls.maxZoom);
+    return setZoom(next);
   }
 
-  function getZoomState() {
-    return { zoom: zoomLevel, minZoom, maxZoom, mode: zoomMode };
+  async function toggleTorch() {
+    if (!hardwareControls.torchSupported) return false;
+    const track = getActiveTrack();
+    if (!track || typeof track.applyConstraints !== 'function') return false;
+
+    resetIdleTimer();
+    const nextState = !torchEnabled;
+    try {
+      await track.applyConstraints({ advanced: [{ torch: nextState }] });
+      torchEnabled = nextState;
+      emitHardwareState();
+      return torchEnabled;
+    } catch {
+      return torchEnabled;
+    }
+  }
+
+  function getHardwareState() {
+    return {
+      zoomSupported: hardwareControls.zoomSupported,
+      zoom: zoomLevel,
+      minZoom: hardwareControls.minZoom,
+      maxZoom: hardwareControls.maxZoom,
+      torchSupported: hardwareControls.torchSupported,
+      torchEnabled,
+    };
   }
 
   async function maybeAdjustExposure(lighting) {
@@ -556,48 +697,62 @@ export function createQrScannerEngine(options = {}) {
     }
   }
 
-  function mapFrameCoordsToViewportSource(result) {
-    // When using digital zoom, frame analysis ran on the zoomed crop region, which matches
-    // the visually scaled video preview; keep frameWidth/frameHeight aligned with that crop.
-    return result;
-  }
-
-  function handleLiveAnalysisResult(rawResult) {
-    const result = mapFrameCoordsToViewportSource(rawResult);
+  function handleLiveAnalysisResult(result, meta) {
     const now = Date.now();
-    const trackedFinders = aggregator.updateTrackedFinders(result.finders, now);
+    const mappedFinders = remapFindersToSource(
+      result.finders,
+      meta.srcX,
+      meta.srcY,
+      meta.srcW,
+      meta.srcH,
+      meta.cropW,
+      meta.cropH,
+    );
+    const trackedFinders = aggregator.updateTrackedFinders(mappedFinders, now);
 
     if (result.decoded && result.decoded.data) {
       consecutiveMisses = 0;
+      const mappedLocation = remapLocationToSource(
+        result.decoded.location,
+        meta.srcX,
+        meta.srcY,
+        meta.srcW,
+        meta.srcH,
+        meta.cropW,
+        meta.cropH,
+      );
       const vote = aggregator.recordVote(result.decoded.data, result.decoded.confidence, now);
       if (vote.confirmed) {
+        clearIdleTimer();
         onStatus({
           state: 'detected',
           hint: '',
           finders: trackedFinders,
-          frameWidth: result.decoded.frameWidth,
-          frameHeight: result.decoded.frameHeight,
-          location: result.decoded.location,
+          frameWidth: meta.videoW,
+          frameHeight: meta.videoH,
+          location: mappedLocation,
         });
         const shouldStop = onDetected({
           data: result.decoded.data,
-          location: result.decoded.location,
-          frameWidth: result.decoded.frameWidth,
-          frameHeight: result.decoded.frameHeight,
+          location: mappedLocation,
+          frameWidth: meta.videoW,
+          frameHeight: meta.videoH,
           pass: result.decoded.pass,
           source: 'camera',
         });
         if (shouldStop === true) {
           pauseScanning();
+        } else {
+          armIdleTimer();
         }
       } else {
         onStatus({
           state: 'confirming',
           hint: 'HOLD STEADY...',
           finders: trackedFinders,
-          frameWidth: result.decoded.frameWidth,
-          frameHeight: result.decoded.frameHeight,
-          location: result.decoded.location,
+          frameWidth: meta.videoW,
+          frameHeight: meta.videoH,
+          location: mappedLocation,
         });
       }
       return;
@@ -605,40 +760,17 @@ export function createQrScannerEngine(options = {}) {
 
     consecutiveMisses += 1;
 
-    // Automatic EV compensation under glare or shadow
     if (result.lighting) {
       maybeAdjustExposure(result.lighting);
     }
 
-    // Automatic digital/optical zoom-in on distant partial finders (respects manual user zoom)
-    if (
-      trackedFinders.length > 0 &&
-      now > userManualZoomUntilTs &&
-      now - lastAutoZoomTs >= config.autoZoomCooldownMs &&
-      captureCanvas.width > 0 &&
-      captureCanvas.height > 0
-    ) {
-      const autoZoom = computeAutoZoomStep(
-        trackedFinders,
-        captureCanvas.width,
-        captureCanvas.height,
-        zoomLevel,
-        Math.min(maxZoom, 3),
-      );
-      if (autoZoom !== null) {
-        lastAutoZoomTs = now;
-        setZoom(autoZoom, { userInitiated: false });
-      }
-    }
-
     if (now < focusingUntilTs) {
-      // Keep user-initiated FOCUSING... prompt visible until lock settles.
       onStatus({
         state: 'focusing',
         hint: 'FOCUSING...',
         finders: trackedFinders,
-        frameWidth: captureCanvas.width,
-        frameHeight: captureCanvas.height,
+        frameWidth: meta.videoW,
+        frameHeight: meta.videoH,
       });
       return;
     }
@@ -649,16 +781,16 @@ export function createQrScannerEngine(options = {}) {
         state: guidance.state,
         hint: guidance.hint,
         finders: trackedFinders,
-        frameWidth: captureCanvas.width,
-        frameHeight: captureCanvas.height,
+        frameWidth: meta.videoW,
+        frameHeight: meta.videoH,
       });
     } else if (consecutiveMisses >= 20) {
       onStatus({
         state: 'no-match',
         hint: 'TAP VIEWFINDER TO FOCUS',
         finders: trackedFinders,
-        frameWidth: captureCanvas.width,
-        frameHeight: captureCanvas.height,
+        frameWidth: meta.videoW,
+        frameHeight: meta.videoH,
       });
       triggerFocus({ x: 0.5, y: 0.5 }, { userInitiated: false });
     } else {
@@ -666,8 +798,8 @@ export function createQrScannerEngine(options = {}) {
         state: 'scanning',
         hint: '',
         finders: trackedFinders,
-        frameWidth: captureCanvas.width,
-        frameHeight: captureCanvas.height,
+        frameWidth: meta.videoW,
+        frameHeight: meta.videoH,
       });
     }
   }
@@ -678,25 +810,32 @@ export function createQrScannerEngine(options = {}) {
     const vh = video.videoHeight;
     if (!vw || !vh) return;
 
-    // Full-frame ROI (or active digital zoom crop if hardware zoom unavailable)
-    const crop =
-      zoomMode === 'digital' && zoomLevel > 1.02
-        ? computeDigitalZoomRect(vw, vh, zoomLevel)
-        : { x: 0, y: 0, width: vw, height: vh };
-
-    const scale = Math.min(1, config.fullFrameMaxWidth / Math.max(crop.width, crop.height));
+    // Crop only the central 60% reticle square before transferring pixels to the worker.
+    const crop = computeCenterCropRect(vw, vh, config.reticleCropRatio);
+    const scale = Math.min(1, config.workerMaxCropDim / Math.max(crop.width, crop.height));
     const fw = Math.max(1, Math.round(crop.width * scale));
     const fh = Math.max(1, Math.round(crop.height * scale));
     resizeCanvasIfNeeded(captureCanvas, fw, fh);
     captureCtx.drawImage(video, crop.x, crop.y, crop.width, crop.height, 0, 0, fw, fh);
 
     const imageData = captureCtx.getImageData(0, 0, fw, fh);
-    const activeWorker = ensureWorker();
+    const meta = {
+      srcX: crop.x,
+      srcY: crop.y,
+      srcW: crop.width,
+      srcH: crop.height,
+      cropW: fw,
+      cropH: fh,
+      videoW: vw,
+      videoH: vh,
+    };
+    activeCropMeta = meta;
 
+    const activeWorker = ensureWorker();
     if (activeWorker) {
       workerBusy = true;
       const jobId = nextJobId++;
-      // Zero-copy Transferable ArrayBuffer prevents main-thread stalls.
+      // Transfer ImageData.data.buffer as a zero-copy Transferable object.
       activeWorker.postMessage(
         { id: jobId, buffer: imageData.data.buffer, width: fw, height: fh, isPhoto: false },
         [imageData.data.buffer],
@@ -708,7 +847,7 @@ export function createQrScannerEngine(options = {}) {
     const jsQR = getJsQR();
     if (!jsQR) return;
     const result = analyzeFramePipeline(jsQR, imageData.data, fw, fh, { isPhoto: false });
-    handleLiveAnalysisResult(result);
+    handleLiveAnalysisResult(result, meta);
   }
 
   function tick(timestamp) {
@@ -729,7 +868,17 @@ export function createQrScannerEngine(options = {}) {
 
   function stopTracks() {
     if (stream) {
-      for (const track of stream.getTracks()) track.stop();
+      const tracks = stream.getTracks();
+      for (const track of tracks) {
+        if (torchEnabled && typeof track.applyConstraints === 'function') {
+          try {
+            track.applyConstraints({ advanced: [{ torch: false }] }).catch(() => {});
+          } catch {
+            // Ignore torch teardown errors.
+          }
+        }
+        track.stop();
+      }
       stream = null;
     }
     if (videoEl) {
@@ -741,7 +890,9 @@ export function createQrScannerEngine(options = {}) {
     startToken += 1;
     isRunning = false;
     isPaused = false;
+    isIdlePaused = false;
     workerBusy = false;
+    clearIdleTimer();
     if (rafId !== null) {
       window.cancelAnimationFrame(rafId);
       rafId = null;
@@ -755,19 +906,25 @@ export function createQrScannerEngine(options = {}) {
     consecutiveMisses = 0;
     lastRefocusTs = 0;
     lastEvTs = 0;
-    lastAutoZoomTs = 0;
     focusingUntilTs = 0;
     currentEv = 0;
     zoomLevel = 1;
-    minZoom = 1;
-    maxZoom = config.maxDigitalZoom;
-    zoomMode = 'digital';
-    emitZoomState();
+    torchEnabled = false;
+    hardwareControls = {
+      zoomSupported: false,
+      minZoom: 1,
+      maxZoom: 1,
+      defaultZoom: 1,
+      zoomStep: 0.1,
+      torchSupported: false,
+    };
+    emitHardwareState();
     onStatus({ state: 'idle', hint: '', finders: [] });
   }
 
   function pauseScanning() {
     isPaused = true;
+    clearIdleTimer();
     if (rafId !== null) {
       window.cancelAnimationFrame(rafId);
       rafId = null;
@@ -780,7 +937,9 @@ export function createQrScannerEngine(options = {}) {
     if (!track || typeof track.applyConstraints !== 'function') return false;
 
     const now = Date.now();
-    if (!userInitiated && now - lastRefocusTs < config.refocusCooldownMs) {
+    if (userInitiated) {
+      resetIdleTimer();
+    } else if (now - lastRefocusTs < config.refocusCooldownMs) {
       return false;
     }
     lastRefocusTs = now;
@@ -791,8 +950,8 @@ export function createQrScannerEngine(options = {}) {
         state: 'focusing',
         hint: 'FOCUSING...',
         finders: aggregator.trackedFinders,
-        frameWidth: captureCanvas.width,
-        frameHeight: captureCanvas.height,
+        frameWidth: activeCropMeta.videoW,
+        frameHeight: activeCropMeta.videoH,
       });
     }
 
@@ -821,8 +980,8 @@ export function createQrScannerEngine(options = {}) {
             state: 'scanning',
             hint: '',
             finders: aggregator.trackedFinders,
-            frameWidth: captureCanvas.width,
-            frameHeight: captureCanvas.height,
+            frameWidth: activeCropMeta.videoW,
+            frameHeight: activeCropMeta.videoH,
           });
         }
       }
@@ -860,7 +1019,11 @@ export function createQrScannerEngine(options = {}) {
         if (firstErr && firstErr.name === 'OverconstrainedError') {
           try {
             mediaStream = await navigator.mediaDevices.getUserMedia({
-              video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } },
+              video: {
+                facingMode: { ideal: 'environment' },
+                width: { ideal: config.idealVideoWidth },
+                height: { ideal: config.idealVideoHeight },
+              },
               audio: false,
             });
           } catch {
@@ -882,22 +1045,35 @@ export function createQrScannerEngine(options = {}) {
       stream = mediaStream;
       await applyContinuousFocusIfSupported(mediaStream);
 
-      // Detect optical/hardware zoom capability vs digital fallback
+      // Query hardware capabilities for zoom (defaulting to 1.5x if supported) and torch.
       const caps = getTrackCapabilities();
-      if (caps && caps.zoom && typeof caps.zoom.max === 'number' && caps.zoom.max > 1) {
-        zoomMode = 'hardware';
-        minZoom = Math.max(1, caps.zoom.min || 1);
-        maxZoom = Math.min(6, caps.zoom.max);
-        zoomLevel = minZoom;
-      } else {
-        zoomMode = 'digital';
-        minZoom = config.minDigitalZoom;
-        maxZoom = config.maxDigitalZoom;
-        zoomLevel = 1;
+      hardwareControls = detectCameraHardwareControls(caps, config.preferredInitialZoom);
+      zoomLevel = hardwareControls.minZoom;
+      torchEnabled = false;
+
+      if (hardwareControls.zoomSupported && hardwareControls.defaultZoom > hardwareControls.minZoom) {
+        const track = getActiveTrack();
+        if (track && typeof track.applyConstraints === 'function') {
+          try {
+            await track.applyConstraints({
+              advanced: [{ zoom: hardwareControls.defaultZoom }],
+            });
+            zoomLevel = hardwareControls.defaultZoom;
+          } catch {
+            zoomLevel = hardwareControls.minZoom;
+          }
+        }
       }
-      emitZoomState();
+      emitHardwareState();
 
       if (videoEl) {
+        // Strictly enforce iOS Safari inline playback attributes before play().
+        videoEl.autoplay = true;
+        videoEl.muted = true;
+        videoEl.playsInline = true;
+        videoEl.setAttribute('playsinline', '');
+        videoEl.setAttribute('muted', '');
+        videoEl.setAttribute('autoplay', '');
         videoEl.srcObject = mediaStream;
         await videoEl.play();
       }
@@ -910,7 +1086,9 @@ export function createQrScannerEngine(options = {}) {
       ensureWorker();
       isRunning = true;
       isPaused = false;
+      isIdlePaused = false;
       lastDispatchTs = 0;
+      armIdleTimer();
       onStatus({ state: 'scanning', hint: '', finders: [] });
       rafId = window.requestAnimationFrame(tick);
       return true;
@@ -973,7 +1151,6 @@ export function createQrScannerEngine(options = {}) {
 
       photoCtx.drawImage(source, 0, 0, w, h);
       const imageData = photoCtx.getImageData(0, 0, w, h);
-      // Release temporary photo canvas backing store immediately.
       photoCanvas.width = 0;
       photoCanvas.height = 0;
 
@@ -1034,10 +1211,14 @@ export function createQrScannerEngine(options = {}) {
     startCamera,
     stopCamera,
     pauseScanning,
+    pauseForIdle,
+    isIdlePaused: () => isIdlePaused,
+    resetIdleTimer,
     triggerFocus,
     setZoom,
-    cycleZoom,
-    getZoomState,
+    toggleZoom,
+    toggleTorch,
+    getHardwareState,
     decodeImageFile,
     dispose,
   };

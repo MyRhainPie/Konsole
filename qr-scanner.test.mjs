@@ -10,7 +10,11 @@ import {
   buildFocusTriggerConstraints,
   computeCenterCropRect,
   decodeWithFallbackPasses,
+  DEFAULT_SCAN_CONFIG,
+  detectCameraHardwareControls,
   estimateAverageLuma,
+  getNextToggleZoom,
+  remapFindersToSource,
   remapLocationToSource,
   ScanStabilityTracker,
 } from './qr-scanner.js';
@@ -154,13 +158,52 @@ test('computeCenterCropRect, remapLocationToSource, and buildCameraConstraints p
   assert.deepEqual(remapped.topLeftCorner, { x: 460, y: 180 });
   assert.deepEqual(remapped.bottomRightCorner, { x: 820, y: 540 });
 
+  const defaultCrop = computeCenterCropRect(1280, 720);
+  // 60% of shortest side (720 * 0.6 = 432) cuts pixel workload by ~80% on 720p mobile streams
+  assert.deepEqual(defaultCrop, { x: 424, y: 144, width: 432, height: 432 });
+  assert.equal(DEFAULT_SCAN_CONFIG.idleTimeoutMs, 45000);
+
   const constraints = buildCameraConstraints();
   assert.equal(constraints.video.facingMode.ideal, 'environment');
-  assert.equal(constraints.video.width.ideal, 1920);
-  assert.equal(constraints.video.height.ideal, 1080);
-  assert.equal(constraints.video.width.max, 3840);
-  assert.equal(constraints.video.height.max, 2160);
+  assert.equal(constraints.video.width.ideal, 1280);
+  assert.equal(constraints.video.height.ideal, 720);
+  assert.equal(constraints.video.width.max, 1280);
+  assert.equal(constraints.video.height.max, 720);
   assert.equal(constraints.video.advanced[0].focusMode, 'continuous');
+});
+
+test('detectCameraHardwareControls enables 1.5x default zoom & torch on supported Android tracks and hides both on iOS Safari', () => {
+  const androidCaps = {
+    zoom: { min: 1, max: 4, step: 0.1 },
+    torch: true,
+  };
+  const androidHw = detectCameraHardwareControls(androidCaps);
+  assert.equal(androidHw.zoomSupported, true);
+  assert.equal(androidHw.defaultZoom, 1.5);
+  assert.equal(androidHw.torchSupported, true);
+
+  // 1.5x -> 2x -> 1x -> 2x compact toggle sequence
+  assert.equal(getNextToggleZoom(1.5, androidHw.minZoom, androidHw.maxZoom), 2);
+  assert.equal(getNextToggleZoom(2, androidHw.minZoom, androidHw.maxZoom), 1);
+  assert.equal(getNextToggleZoom(1, androidHw.minZoom, androidHw.maxZoom), 2);
+
+  // iOS Safari exposes neither hardware zoom nor torch capabilities
+  const iosHw = detectCameraHardwareControls({ width: { min: 1, max: 1280 } });
+  assert.equal(iosHw.zoomSupported, false);
+  assert.equal(iosHw.torchSupported, false);
+  assert.equal(iosHw.defaultZoom, 1);
+
+  const remappedFinders = remapFindersToSource(
+    [{ x: 216, y: 216, size: 40, moduleSize: 5, count: 1 }],
+    424,
+    144,
+    432,
+    432,
+    432,
+    432,
+  );
+  assert.equal(remappedFinders[0].x, 640);
+  assert.equal(remappedFinders[0].y, 360);
 });
 
 test('buildFocusTriggerConstraints builds single-shot + pointsOfInterest or safe fallbacks', () => {
