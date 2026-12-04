@@ -4,8 +4,10 @@ import jsQR from 'jsqr';
 import QRCode from 'qrcode';
 import {
   applyAdaptiveThreshold,
+  applyContinuousFocusIfSupported,
   applyGrayscaleContrastStretch,
   buildCameraConstraints,
+  buildFocusTriggerConstraints,
   computeCenterCropRect,
   decodeWithFallbackPasses,
   estimateAverageLuma,
@@ -154,7 +156,77 @@ test('computeCenterCropRect, remapLocationToSource, and buildCameraConstraints p
 
   const constraints = buildCameraConstraints();
   assert.equal(constraints.video.facingMode.ideal, 'environment');
-  assert.equal(constraints.video.width.ideal, 1280);
-  assert.equal(constraints.video.height.ideal, 720);
+  assert.equal(constraints.video.width.ideal, 1920);
+  assert.equal(constraints.video.height.ideal, 1080);
+  assert.equal(constraints.video.width.max, 3840);
+  assert.equal(constraints.video.height.max, 2160);
   assert.equal(constraints.video.advanced[0].focusMode, 'continuous');
+});
+
+test('buildFocusTriggerConstraints builds single-shot + pointsOfInterest or safe fallbacks', () => {
+  const fullCaps = {
+    focusMode: ['manual', 'single-shot', 'continuous'],
+    exposureMode: ['continuous'],
+    pointsOfInterest: true,
+  };
+  const tapped = buildFocusTriggerConstraints(fullCaps, { x: 0.3456, y: 0.7891 });
+  assert.deepEqual(tapped, {
+    advanced: [
+      {
+        focusMode: 'single-shot',
+        pointsOfInterest: [{ x: 0.346, y: 0.789 }],
+        exposureMode: 'continuous',
+      },
+    ],
+  });
+
+  const contOnly = buildFocusTriggerConstraints({ focusMode: ['continuous'] });
+  assert.deepEqual(contOnly, { advanced: [{ focusMode: 'continuous' }] });
+
+  assert.equal(buildFocusTriggerConstraints({}), null);
+});
+
+test('applyContinuousFocusIfSupported applies continuous focus, exposure, and white-balance safely', async () => {
+  const applied = [];
+  const fakeStream = {
+    getVideoTracks: () => [
+      {
+        getCapabilities: () => ({
+          focusMode: ['single-shot', 'continuous'],
+          exposureMode: ['continuous'],
+          whiteBalanceMode: ['continuous'],
+        }),
+        applyConstraints: async (c) => {
+          applied.push(c);
+        },
+      },
+    ],
+  };
+
+  const ok = await applyContinuousFocusIfSupported(fakeStream);
+  assert.equal(ok, true);
+  assert.deepEqual(applied, [
+    {
+      advanced: [
+        {
+          focusMode: 'continuous',
+          exposureMode: 'continuous',
+          whiteBalanceMode: 'continuous',
+        },
+      ],
+    },
+  ]);
+});
+
+test('decodeWithFallbackPasses handles non-square frames when reusable buffer is larger', () => {
+  const oversizedBuffers = {
+    gray: new Uint8Array(640 * 640),
+    rgba: new Uint8ClampedArray(640 * 640 * 4),
+    integral: new Int32Array(641 * 641),
+    ensure() {},
+  };
+  const nonSquare = new Uint8ClampedArray(320 * 240 * 4).fill(120);
+  // Must not throw "Malformed data passed to binarizer."
+  const hit = decodeWithFallbackPasses(jsQR, nonSquare, 320, 240, oversizedBuffers);
+  assert.equal(hit, null);
 });

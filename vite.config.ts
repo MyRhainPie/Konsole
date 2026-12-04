@@ -9,6 +9,8 @@ const ROOT_PWA_FILES = [
   'manifest.json',
   'sw.js',
   'jsQR.js',
+  'qr-cv.js',
+  'qr-worker.js',
   'icon.svg',
   'pwa-192x192.png',
   'pwa-512x512.png',

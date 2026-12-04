@@ -13,7 +13,7 @@ import {
 } from './konsole-core.js';
 import { createQrScannerEngine } from './qr-scanner.js';
 
-const DEFAULT_RETICLE = { x: 22, y: 22, width: 56, height: 56 };
+const DEFAULT_RETICLE = { x: 10, y: 14, width: 80, height: 71 };
 const SVG_NS = 'http://www.w3.org/2000/svg';
 
 // Register relative Service Worker so both root domains and GitHub Pages subpaths work offline.
@@ -35,7 +35,10 @@ const el = {
   tabScanner: document.getElementById('tab-scanner'),
   viewport: document.getElementById('scanner-viewport'),
   video: document.getElementById('scanner-video'),
+  finderOverlays: document.getElementById('finder-overlays'),
   reticlePath: document.getElementById('reticle-path'),
+  focusRingPath: document.getElementById('focus-ring-path'),
+  zoomBtn: document.getElementById('btn-zoom'),
   scannerHint: document.getElementById('scanner-hint'),
   cameraFallback: document.getElementById('camera-fallback'),
   cameraMessage: document.getElementById('camera-message'),
@@ -52,6 +55,7 @@ const el = {
 let activeTab = 'cartridges';
 let savedItems = loadSavedCartridges();
 let holdTimerId = null;
+let focusRingTimerId = null;
 let toastTimerId = null;
 let ejectFadeTimerId = null;
 let isPlaying = false;
@@ -324,9 +328,57 @@ function snapReticleToLocation(location, frameWidth, frameHeight) {
   updateReticle(box, true);
 }
 
+function showFocusRingAt(nx, ny) {
+  if (!el.focusRingPath) return;
+  const size = 18;
+  const cx = Math.max(size / 2 + 2, Math.min(100 - size / 2 - 2, nx * 100));
+  const cy = Math.max(size / 2 + 2, Math.min(100 - size / 2 - 2, ny * 100));
+  el.focusRingPath.setAttribute(
+    'd',
+    buildReticlePath({ x: cx - size / 2, y: cy - size / 2, width: size, height: size }),
+  );
+  el.focusRingPath.setAttribute('opacity', '1');
+  window.clearTimeout(focusRingTimerId);
+  focusRingTimerId = window.setTimeout(() => {
+    if (el.focusRingPath) el.focusRingPath.setAttribute('opacity', '0');
+  }, 550);
+}
+
+function renderFinderOverlays(finders, frameWidth, frameHeight) {
+  if (!el.finderOverlays) return;
+  el.finderOverlays.textContent = '';
+  if (!Array.isArray(finders) || finders.length === 0 || !el.viewport || !frameWidth || !frameHeight) {
+    return;
+  }
+
+  const rect = el.viewport.getBoundingClientRect();
+  if (!rect.width || !rect.height) return;
+
+  const scale = Math.max(rect.width / frameWidth, rect.height / frameHeight);
+  const offsetX = (frameWidth * scale - rect.width) / 2;
+  const offsetY = (frameHeight * scale - rect.height) / 2;
+
+  for (const f of finders) {
+    const cx = ((f.x * scale - offsetX) / rect.width) * 100;
+    const cy = ((f.y * scale - offsetY) / rect.height) * 100;
+    const half = Math.max(3, Math.min(12, (((f.size || 24) * scale) / rect.width) * 50));
+
+    const box = document.createElementNS(SVG_NS, 'rect');
+    box.setAttribute('x', String(Math.max(1, Math.min(99 - half * 2, cx - half)).toFixed(2)));
+    box.setAttribute('y', String(Math.max(1, Math.min(99 - half * 2, cy - half)).toFixed(2)));
+    box.setAttribute('width', String((half * 2).toFixed(2)));
+    box.setAttribute('height', String((half * 2).toFixed(2)));
+    box.setAttribute('fill', 'rgba(79, 209, 197, 0.14)');
+    box.setAttribute('stroke', finders.length >= 3 ? '#4fd1c5' : '#f6c453');
+    box.setAttribute('stroke-width', '1.6');
+    el.finderOverlays.appendChild(box);
+  }
+}
+
 function showCameraFallback(message) {
   if (el.cameraMessage) el.cameraMessage.textContent = message;
   if (el.cameraFallback) el.cameraFallback.classList.remove('hidden');
+  if (el.zoomBtn) el.zoomBtn.classList.add('hidden');
 }
 
 function hideCameraFallback() {
@@ -351,12 +403,27 @@ function handleDecodedUri(rawUri) {
 
 const scanner = createQrScannerEngine({
   onStatus(status) {
+    renderFinderOverlays(status.finders, status.frameWidth, status.frameHeight);
     if (status.state === 'confirming' && status.location) {
       snapReticleToLocation(status.location, status.frameWidth, status.frameHeight);
     } else if (status.state === 'scanning' || status.state === 'idle') {
       updateReticle(DEFAULT_RETICLE, false);
     }
     setScannerHint(status.state, status.hint || '');
+  },
+  onZoomChange(zState) {
+    if (el.zoomBtn) {
+      el.zoomBtn.textContent = `${zState.zoom.toFixed(1)}×`;
+      const showBtn =
+        activeTab === 'scanner' &&
+        !isPlaying &&
+        (!el.cameraFallback || el.cameraFallback.classList.contains('hidden'));
+      el.zoomBtn.classList.toggle('hidden', !showBtn);
+    }
+    if (el.video) {
+      const cssScale = zState.mode === 'digital' ? zState.zoom : 1;
+      el.video.style.transform = cssScale > 1.01 ? `scale(${cssScale})` : '';
+    }
   },
   onDetected(hit) {
     const parsed = parseHtmlDataUri(hit.data);
@@ -386,6 +453,7 @@ const scanner = createQrScannerEngine({
   onError(error, isSecureContext) {
     const classified = classifyCameraError(error, isSecureContext);
     setScannerHint('error', '');
+    renderFinderOverlays([], 0, 0);
     showCameraFallback(classified.message);
     showToast(classified.message, 'error');
   },
@@ -394,6 +462,11 @@ const scanner = createQrScannerEngine({
 function stopScanner() {
   window.clearTimeout(holdTimerId);
   holdTimerId = null;
+  window.clearTimeout(focusRingTimerId);
+  focusRingTimerId = null;
+  if (el.focusRingPath) el.focusRingPath.setAttribute('opacity', '0');
+  if (el.zoomBtn) el.zoomBtn.classList.add('hidden');
+  renderFinderOverlays([], 0, 0);
   scanner.stopCamera();
   setScannerHint('idle', '');
   updateReticle(DEFAULT_RETICLE, false);
@@ -531,7 +604,63 @@ if (el.loadQrBtn && el.qrFileInput) {
   });
 }
 
+if (el.zoomBtn) {
+  el.zoomBtn.addEventListener('click', (event) => {
+    event.stopPropagation();
+    scanner.cycleZoom();
+  });
+}
+
 if (el.viewport) {
+  let pinchStartDist = 0;
+  let pinchStartZoom = 1;
+
+  el.viewport.addEventListener(
+    'touchstart',
+    (event) => {
+      if (event.touches.length === 2) {
+        const dx = event.touches[0].clientX - event.touches[1].clientX;
+        const dy = event.touches[0].clientY - event.touches[1].clientY;
+        pinchStartDist = Math.hypot(dx, dy);
+        pinchStartZoom = scanner.getZoomState().zoom;
+      }
+    },
+    { passive: true },
+  );
+
+  el.viewport.addEventListener(
+    'touchmove',
+    (event) => {
+      if (event.touches.length === 2 && pinchStartDist > 0) {
+        event.preventDefault();
+        const dx = event.touches[0].clientX - event.touches[1].clientX;
+        const dy = event.touches[0].clientY - event.touches[1].clientY;
+        const dist = Math.hypot(dx, dy);
+        const targetZoom = pinchStartZoom * (dist / pinchStartDist);
+        scanner.setZoom(targetZoom, { userInitiated: true });
+      }
+    },
+    { passive: false },
+  );
+
+  el.viewport.addEventListener('dblclick', (event) => {
+    if (event.target === el.zoomBtn) return;
+    if (activeTab !== 'scanner' || isPlaying) return;
+    if (el.cameraFallback && !el.cameraFallback.classList.contains('hidden')) return;
+    scanner.cycleZoom();
+  });
+
+  el.viewport.addEventListener('click', (event) => {
+    if (event.target === el.zoomBtn) return;
+    if (activeTab !== 'scanner' || isPlaying) return;
+    if (el.cameraFallback && !el.cameraFallback.classList.contains('hidden')) return;
+    const rect = el.viewport.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
+    const nx = Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width));
+    const ny = Math.max(0, Math.min(1, (event.clientY - rect.top) / rect.height));
+    showFocusRingAt(nx, ny);
+    scanner.triggerFocus({ x: nx, y: ny }, { userInitiated: true });
+  });
   el.viewport.addEventListener('dragover', (event) => {
     event.preventDefault();
   });

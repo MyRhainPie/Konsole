@@ -1,26 +1,39 @@
 /**
- * Adaptive offline-first QR scanner engine using local jsQR and HTML5 Canvas.
- * Pure vanilla ES module — zero UI markup, zero external CDNs, reusable buffers.
+ * High-density & large-surface QR scanner controller.
+ * Features:
+ * - Full-frame multi-scale pyramid CV pipeline running off-thread in qr-worker.js
+ * - Frame-dropping backpressure (zero queue buildup, 60fps UI)
+ * - 1080p/4K high-res capture with safe fallback
+ * - Continuous autofocus (CAF), tap-to-focus/meter, automatic EV anti-glare compensation
+ * - Pinch-to-zoom, tap-to-zoom, and automatic digital/optical zoom on distant finders
+ * - Temporal multi-frame voting and EMA finder-pattern corner tracking
+ * - High-resolution multi-pass photo library import
  */
+import {
+  analyzeFramePipeline,
+  computeAutoZoomStep,
+  computeEvAdjustment,
+  TemporalFrameAggregator,
+} from './qr-cv.js';
 
 export const DEFAULT_SCAN_CONFIG = {
-  fullFrameMaxWidth: 720,
-  cropRatio: 0.62,
-  cropTargetSize: 640,
-  galleryMaxOriginalDim: 1800,
-  galleryScaledDim: 960,
-  scanIntervalMs: 175,
-  confirmWindowMs: 1200,
-  lowLightLumaThreshold: 48,
-  lowLightFramesBeforeHint: 5,
-  noMatchFramesBeforeHint: 16,
-  idealVideoWidth: 1280,
-  idealVideoHeight: 720,
+  fullFrameMaxWidth: 1280,
+  galleryMaxOriginalDim: 2200,
+  scanIntervalMs: 140,
+  confirmWindowMs: 1500,
+  refocusCooldownMs: 4000,
+  evCooldownMs: 1600,
+  autoZoomCooldownMs: 900,
+  minDigitalZoom: 1,
+  maxDigitalZoom: 4,
+  idealVideoWidth: 1920,
+  idealVideoHeight: 1080,
+  maxVideoWidth: 3840,
+  maxVideoHeight: 2160,
 };
 
 /**
- * Computes fast strided average luminance (0–255) to detect low-light frames
- * without iterating over every pixel.
+ * Computes fast strided average luminance (0–255).
  */
 export function estimateAverageLuma(rgba, width, height) {
   const totalPixels = width * height;
@@ -32,7 +45,6 @@ export function estimateAverageLuma(rgba, width, height) {
 
   for (let p = 0; p < totalPixels; p += stride) {
     const i = p * 4;
-    // Fast integer approximation of Rec. 601 luminance
     sum += (rgba[i] * 77 + rgba[i + 1] * 150 + rgba[i + 2] * 29) >> 8;
     count += 1;
   }
@@ -41,13 +53,15 @@ export function estimateAverageLuma(rgba, width, height) {
 }
 
 /**
- * Converts RGBA into a contrast-stretched grayscale RGBA image (in-place or into output buffer).
- * Uses 2nd–98th percentile clipping so specular glare spots do not collapse contrast.
+ * Converts RGBA into a contrast-stretched grayscale RGBA image.
  */
 export function applyGrayscaleContrastStretch(srcRgba, width, height, outRgba, grayOut) {
   const pixelCount = width * height;
-  const gray = grayOut && grayOut.length >= pixelCount ? grayOut : new Uint8Array(pixelCount);
-  const dst = outRgba && outRgba.length >= pixelCount * 4 ? outRgba : new Uint8ClampedArray(pixelCount * 4);
+  const gray = grayOut && grayOut.length >= pixelCount ? grayOut.subarray(0, pixelCount) : new Uint8Array(pixelCount);
+  const dst =
+    outRgba && outRgba.length >= pixelCount * 4
+      ? outRgba.subarray(0, pixelCount * 4)
+      : new Uint8ClampedArray(pixelCount * 4);
   const hist = new Uint32Array(256);
 
   for (let p = 0; p < pixelCount; p += 1) {
@@ -100,22 +114,20 @@ export function applyGrayscaleContrastStretch(srcRgba, width, height, outRgba, g
 }
 
 /**
- * Bradley–Roth style local adaptive thresholding using an integral image.
- * Recovers QR modules under uneven lighting, screen glare, and cast shadows.
+ * Local adaptive thresholding using an integral image.
  */
 export function applyAdaptiveThreshold(gray, width, height, outRgba, integralBuf, bias = 10) {
   const pixelCount = width * height;
-  const dst = outRgba && outRgba.length >= pixelCount * 4 ? outRgba : new Uint8ClampedArray(pixelCount * 4);
+  const dst =
+    outRgba && outRgba.length >= pixelCount * 4
+      ? outRgba.subarray(0, pixelCount * 4)
+      : new Uint8ClampedArray(pixelCount * 4);
   const strideW = width + 1;
   const integralSize = strideW * (height + 1);
-  const integral = integralBuf && integralBuf.length >= integralSize
-    ? integralBuf
-    : new Int32Array(integralSize);
+  const integral =
+    integralBuf && integralBuf.length >= integralSize ? integralBuf : new Int32Array(integralSize);
 
-  // Zero first row
-  for (let x = 0; x < strideW; x += 1) {
-    integral[x] = 0;
-  }
+  for (let x = 0; x < strideW; x += 1) integral[x] = 0;
 
   for (let y = 0; y < height; y += 1) {
     let rowSum = 0;
@@ -184,7 +196,7 @@ export function remapLocationToSource(location, srcX, srcY, srcW, srcH, canvasW,
 }
 
 /**
- * Computes centered square crop bounds inside a source frame.
+ * Computes centered crop rectangle for a given zoom/crop ratio.
  */
 export function computeCenterCropRect(sourceWidth, sourceHeight, cropRatio = 0.62) {
   const minSide = Math.min(sourceWidth, sourceHeight);
@@ -195,10 +207,19 @@ export function computeCenterCropRect(sourceWidth, sourceHeight, cropRatio = 0.6
 }
 
 /**
- * Tracks scan stability for live camera frames:
- * - Clean full-frame matches confirm immediately (or after 1 hit when confidence === 'clean').
- * - Fallback / enhanced-pass matches require 2 consistent detections of the same payload
- *   within `confirmWindowMs` to filter out noisy false positives.
+ * Computes full-aspect digital zoom crop rectangle inside a source video frame.
+ */
+export function computeDigitalZoomRect(sourceWidth, sourceHeight, zoomFactor = 1) {
+  const z = Math.max(1, zoomFactor);
+  const width = Math.max(1, Math.round(sourceWidth / z));
+  const height = Math.max(1, Math.round(sourceHeight / z));
+  const x = Math.max(0, Math.round((sourceWidth - width) / 2));
+  const y = Math.max(0, Math.round((sourceHeight - height) / 2));
+  return { x, y, width, height };
+}
+
+/**
+ * Tracks scan stability for live camera frames.
  */
 export class ScanStabilityTracker {
   constructor(confirmWindowMs = DEFAULT_SCAN_CONFIG.confirmWindowMs) {
@@ -216,9 +237,7 @@ export class ScanStabilityTracker {
 
   record(data, confidence, now = Date.now()) {
     const normalized = typeof data === 'string' ? data : '';
-    if (!normalized) {
-      return { confirmed: false, hits: 0 };
-    }
+    if (!normalized) return { confirmed: false, hits: 0 };
 
     if (confidence === 'clean') {
       this.reset();
@@ -245,15 +264,15 @@ export class ScanStabilityTracker {
 }
 
 /**
- * Builds optimal rear-camera getUserMedia constraints with continuous focus hint
- * when supported, while keeping fallbacks safe across iOS Safari, Firefox, and Android Chrome.
+ * Builds high-resolution rear-camera getUserMedia constraints (1080p ideal, up to 4K)
+ * with continuous autofocus tuned for far-field/macro transitions.
  */
 export function buildCameraConstraints(config = DEFAULT_SCAN_CONFIG) {
   return {
     video: {
       facingMode: { ideal: 'environment' },
-      width: { ideal: config.idealVideoWidth },
-      height: { ideal: config.idealVideoHeight },
+      width: { ideal: config.idealVideoWidth, max: config.maxVideoWidth },
+      height: { ideal: config.idealVideoHeight, max: config.maxVideoHeight },
       advanced: [{ focusMode: 'continuous' }],
     },
     audio: false,
@@ -261,7 +280,44 @@ export function buildCameraConstraints(config = DEFAULT_SCAN_CONFIG) {
 }
 
 /**
- * Safely applies continuous autofocus on an active video track if the browser/device exposes it.
+ * Builds optimal track constraints for tap-to-focus and tap-to-meter exposure at normalized {x, y}.
+ */
+export function buildFocusTriggerConstraints(capabilities, point = null) {
+  if (!capabilities || typeof capabilities !== 'object') return null;
+
+  const focusModes = Array.isArray(capabilities.focusMode) ? capabilities.focusMode : [];
+  const exposureModes = Array.isArray(capabilities.exposureMode) ? capabilities.exposureMode : [];
+  const constraint = {};
+
+  if (focusModes.includes('single-shot')) {
+    constraint.focusMode = 'single-shot';
+  } else if (focusModes.includes('continuous')) {
+    constraint.focusMode = 'continuous';
+  }
+
+  if (
+    point &&
+    typeof point.x === 'number' &&
+    typeof point.y === 'number' &&
+    ('pointsOfInterest' in capabilities || focusModes.length > 0)
+  ) {
+    constraint.pointsOfInterest = [
+      {
+        x: Math.max(0, Math.min(1, Number(point.x.toFixed(3)))),
+        y: Math.max(0, Math.min(1, Number(point.y.toFixed(3)))),
+      },
+    ];
+  }
+
+  if (exposureModes.includes('continuous')) {
+    constraint.exposureMode = 'continuous';
+  }
+
+  return Object.keys(constraint).length > 0 ? { advanced: [constraint] } : null;
+}
+
+/**
+ * Safely applies continuous autofocus, auto-exposure, and auto-white-balance where supported.
  */
 export async function applyContinuousFocusIfSupported(stream) {
   if (!stream || typeof stream.getVideoTracks !== 'function') return false;
@@ -270,72 +326,53 @@ export async function applyContinuousFocusIfSupported(stream) {
 
   try {
     const caps = typeof track.getCapabilities === 'function' ? track.getCapabilities() : null;
-    if (caps && Array.isArray(caps.focusMode) && caps.focusMode.includes('continuous')) {
-      await track.applyConstraints({ advanced: [{ focusMode: 'continuous' }] });
+    if (!caps || typeof caps !== 'object') return false;
+
+    const advanced = {};
+    if (Array.isArray(caps.focusMode) && caps.focusMode.includes('continuous')) {
+      advanced.focusMode = 'continuous';
+    }
+    if (Array.isArray(caps.exposureMode) && caps.exposureMode.includes('continuous')) {
+      advanced.exposureMode = 'continuous';
+    }
+    if (Array.isArray(caps.whiteBalanceMode) && caps.whiteBalanceMode.includes('continuous')) {
+      advanced.whiteBalanceMode = 'continuous';
+    }
+
+    if (Object.keys(advanced).length > 0) {
+      await track.applyConstraints({ advanced: [advanced] });
       return true;
     }
   } catch {
-    // Ignore unsupported focus constraints on older or restricted browsers.
+    // Ignore unsupported camera constraints.
   }
   return false;
 }
 
 /**
- * Pure reusable buffer pool to prevent repeated typed array allocations during fallback passes.
- */
-function createWorkBuffers() {
-  return {
-    gray: new Uint8Array(0),
-    rgba: new Uint8ClampedArray(0),
-    integral: new Int32Array(0),
-    ensure(width, height) {
-      const pixels = width * height;
-      if (this.gray.length < pixels) {
-        this.gray = new Uint8Array(pixels);
-      }
-      if (this.rgba.length < pixels * 4) {
-        this.rgba = new Uint8ClampedArray(pixels * 4);
-      }
-      const integralLen = (width + 1) * (height + 1);
-      if (this.integral.length < integralLen) {
-        this.integral = new Int32Array(integralLen);
-      }
-    },
-  };
-}
-
-/**
- * Runs fallback grayscale contrast stretch and adaptive threshold passes ONLY when
- * standard jsQR returned null.
+ * Runs contrast + adaptive threshold fallback passes using exact-length buffer views.
  */
 export function decodeWithFallbackPasses(jsQR, srcRgba, width, height, buffers) {
   buffers.ensure(width, height);
+  const pixelCount = width * height;
+  const rgbaView = buffers.rgba.subarray(0, pixelCount * 4);
+  const grayView = buffers.gray.subarray(0, pixelCount);
+
   const { rgba: contrastRgba, gray } = applyGrayscaleContrastStretch(
     srcRgba,
     width,
     height,
-    buffers.rgba,
-    buffers.gray,
+    rgbaView,
+    grayView,
   );
 
-  const contrastHit = jsQR(contrastRgba, width, height, {
-    inversionAttempts: 'attemptBoth',
-  });
+  const contrastHit = jsQR(contrastRgba, width, height, { inversionAttempts: 'attemptBoth' });
   if (contrastHit && contrastHit.data) {
     return { code: contrastHit, pass: 'contrast' };
   }
 
-  const thresholdRgba = applyAdaptiveThreshold(
-    gray,
-    width,
-    height,
-    buffers.rgba,
-    buffers.integral,
-    10,
-  );
-  const thresholdHit = jsQR(thresholdRgba, width, height, {
-    inversionAttempts: 'attemptBoth',
-  });
+  const thresholdRgba = applyAdaptiveThreshold(gray, width, height, rgbaView, buffers.integral, 10);
+  const thresholdHit = jsQR(thresholdRgba, width, height, { inversionAttempts: 'attemptBoth' });
   if (thresholdHit && thresholdHit.data) {
     return { code: thresholdHit, pass: 'threshold' };
   }
@@ -344,44 +381,95 @@ export function decodeWithFallbackPasses(jsQR, srcRgba, width, height, buffers) 
 }
 
 /**
- * Creates a reusable, UI-free QR scanner controller managing:
- * - Camera lifecycle & continuous focus
- * - Throttled multi-pass live scanning (full-frame -> reticle crop/upscale -> contrast/threshold)
- * - Stability confirmation on live frames
- * - Multi-pass instant gallery image decoding
- * - Reusable offscreen canvases and clean bitmap/stream teardown
+ * Creates a reusable, non-blocking QR scanner engine backed by qr-worker.js with
+ * frame-dropping backpressure, full-frame multi-scale pyramid analysis, optical/digital zoom,
+ * EV anti-glare control, tap-to-focus/meter, and real-time finder-pattern guidance.
  */
 export function createQrScannerEngine(options = {}) {
   const config = { ...DEFAULT_SCAN_CONFIG, ...(options.config || {}) };
-  const getJsQR = options.getJsQR || (() => (typeof globalThis.jsQR === 'function' ? globalThis.jsQR : null));
+  const getJsQR =
+    options.getJsQR || (() => (typeof globalThis.jsQR === 'function' ? globalThis.jsQR : null));
   const onStatus = typeof options.onStatus === 'function' ? options.onStatus : () => {};
   const onDetected = typeof options.onDetected === 'function' ? options.onDetected : () => {};
   const onError = typeof options.onError === 'function' ? options.onError : () => {};
+  const onZoomChange = typeof options.onZoomChange === 'function' ? options.onZoomChange : () => {};
 
-  // Reusable offscreen canvases (allocated once, resized only when dimensions change).
-  const fullCanvas = document.createElement('canvas');
-  const fullCtx = fullCanvas.getContext('2d', { willReadFrequently: true });
-  const cropCanvas = document.createElement('canvas');
-  const cropCtx = cropCanvas.getContext('2d', { willReadFrequently: true });
-  const buffers = createWorkBuffers();
-  const stability = new ScanStabilityTracker(config.confirmWindowMs);
+  const captureCanvas = document.createElement('canvas');
+  const captureCtx = captureCanvas.getContext('2d', { willReadFrequently: true });
+  const aggregator = new TemporalFrameAggregator(config.confirmWindowMs, 0.45);
 
   let videoEl = null;
   let stream = null;
   let rafId = null;
+  let refocusResetTimerId = null;
   let isRunning = false;
   let isPaused = false;
-  let lastAttemptTs = 0;
-  let consecutiveLowLight = 0;
+  let lastDispatchTs = 0;
+  let lastRefocusTs = 0;
+  let lastEvTs = 0;
+  let lastAutoZoomTs = 0;
+  let focusingUntilTs = 0;
   let consecutiveMisses = 0;
-  let lastStatusKey = '';
   let startToken = 0;
 
-  function emitStatus(state, hint = '', extra = {}) {
-    const key = `${state}|${hint}`;
-    if (key === lastStatusKey) return;
-    lastStatusKey = key;
-    onStatus({ state, hint, ...extra });
+  // Camera zoom & EV state
+  let zoomLevel = 1;
+  let minZoom = 1;
+  let maxZoom = config.maxDigitalZoom;
+  let zoomMode = 'digital';
+  let currentEv = 0;
+  let userManualZoomUntilTs = 0;
+
+  // Background Web Worker with frame-dropping backpressure
+  let worker = null;
+  let workerDisabled = false;
+  let workerBusy = false;
+  let nextJobId = 1;
+  const pendingPhotoJobs = new Map();
+
+  function ensureWorker() {
+    if (workerDisabled || typeof Worker !== 'function') return null;
+    if (worker) return worker;
+
+    try {
+      const instance = new Worker(new URL('./qr-worker.js', import.meta.url), { type: 'module' });
+      instance.addEventListener('message', (event) => {
+        const msg = event.data;
+        if (!msg) return;
+
+        if (pendingPhotoJobs.has(msg.id)) {
+          const resolver = pendingPhotoJobs.get(msg.id);
+          pendingPhotoJobs.delete(msg.id);
+          resolver(msg);
+          return;
+        }
+
+        workerBusy = false;
+        if (!isRunning || isPaused) return;
+        if (msg.ok && msg.result) {
+          handleLiveAnalysisResult(msg.result);
+        }
+      });
+
+      instance.addEventListener('error', () => {
+        workerDisabled = true;
+        workerBusy = false;
+        if (worker) {
+          worker.terminate();
+          worker = null;
+        }
+        for (const [, resolver] of pendingPhotoJobs) {
+          resolver({ ok: false, error: 'WORKER_FAILED' });
+        }
+        pendingPhotoJobs.clear();
+      });
+
+      worker = instance;
+      return worker;
+    } catch {
+      workerDisabled = true;
+      return null;
+    }
   }
 
   function resizeCanvasIfNeeded(canvas, width, height) {
@@ -391,11 +479,257 @@ export function createQrScannerEngine(options = {}) {
     }
   }
 
+  function getActiveTrack() {
+    if (!stream || typeof stream.getVideoTracks !== 'function') return null;
+    return stream.getVideoTracks()[0] || null;
+  }
+
+  function getTrackCapabilities() {
+    const track = getActiveTrack();
+    if (!track || typeof track.getCapabilities !== 'function') return null;
+    try {
+      return track.getCapabilities() || null;
+    } catch {
+      return null;
+    }
+  }
+
+  function emitZoomState() {
+    onZoomChange({
+      zoom: Number(zoomLevel.toFixed(2)),
+      minZoom,
+      maxZoom,
+      mode: zoomMode,
+    });
+  }
+
+  async function setZoom(targetZoom, { userInitiated = false } = {}) {
+    const clamped = Number(Math.max(minZoom, Math.min(maxZoom, targetZoom)).toFixed(2));
+    if (userInitiated) {
+      userManualZoomUntilTs = Date.now() + 6000;
+    }
+    if (Math.abs(clamped - zoomLevel) < 0.02) return zoomLevel;
+
+    zoomLevel = clamped;
+    if (zoomMode === 'hardware') {
+      const track = getActiveTrack();
+      if (track && typeof track.applyConstraints === 'function') {
+        try {
+          await track.applyConstraints({ advanced: [{ zoom: clamped }] });
+        } catch {
+          zoomMode = 'digital';
+        }
+      }
+    }
+
+    emitZoomState();
+    return zoomLevel;
+  }
+
+  function cycleZoom() {
+    const steps = [1, 2, 3].filter((z) => z <= maxZoom);
+    if (steps.length === 0) return setZoom(1, { userInitiated: true });
+    const next = steps.find((z) => z > zoomLevel + 0.15) ?? steps[0];
+    return setZoom(next, { userInitiated: true });
+  }
+
+  function getZoomState() {
+    return { zoom: zoomLevel, minZoom, maxZoom, mode: zoomMode };
+  }
+
+  async function maybeAdjustExposure(lighting) {
+    const now = Date.now();
+    if (now - lastEvTs < config.evCooldownMs) return;
+    const caps = getTrackCapabilities();
+    const nextEv = computeEvAdjustment(lighting, caps, currentEv);
+    if (nextEv === null) return;
+
+    const track = getActiveTrack();
+    if (!track || typeof track.applyConstraints !== 'function') return;
+
+    lastEvTs = now;
+    try {
+      await track.applyConstraints({ advanced: [{ exposureCompensation: nextEv }] });
+      currentEv = nextEv;
+    } catch {
+      // Ignore if device rejects dynamic EV adjustment.
+    }
+  }
+
+  function mapFrameCoordsToViewportSource(result) {
+    // When using digital zoom, frame analysis ran on the zoomed crop region, which matches
+    // the visually scaled video preview; keep frameWidth/frameHeight aligned with that crop.
+    return result;
+  }
+
+  function handleLiveAnalysisResult(rawResult) {
+    const result = mapFrameCoordsToViewportSource(rawResult);
+    const now = Date.now();
+    const trackedFinders = aggregator.updateTrackedFinders(result.finders, now);
+
+    if (result.decoded && result.decoded.data) {
+      consecutiveMisses = 0;
+      const vote = aggregator.recordVote(result.decoded.data, result.decoded.confidence, now);
+      if (vote.confirmed) {
+        onStatus({
+          state: 'detected',
+          hint: '',
+          finders: trackedFinders,
+          frameWidth: result.decoded.frameWidth,
+          frameHeight: result.decoded.frameHeight,
+          location: result.decoded.location,
+        });
+        const shouldStop = onDetected({
+          data: result.decoded.data,
+          location: result.decoded.location,
+          frameWidth: result.decoded.frameWidth,
+          frameHeight: result.decoded.frameHeight,
+          pass: result.decoded.pass,
+          source: 'camera',
+        });
+        if (shouldStop === true) {
+          pauseScanning();
+        }
+      } else {
+        onStatus({
+          state: 'confirming',
+          hint: 'HOLD STEADY...',
+          finders: trackedFinders,
+          frameWidth: result.decoded.frameWidth,
+          frameHeight: result.decoded.frameHeight,
+          location: result.decoded.location,
+        });
+      }
+      return;
+    }
+
+    consecutiveMisses += 1;
+
+    // Automatic EV compensation under glare or shadow
+    if (result.lighting) {
+      maybeAdjustExposure(result.lighting);
+    }
+
+    // Automatic digital/optical zoom-in on distant partial finders (respects manual user zoom)
+    if (
+      trackedFinders.length > 0 &&
+      now > userManualZoomUntilTs &&
+      now - lastAutoZoomTs >= config.autoZoomCooldownMs &&
+      captureCanvas.width > 0 &&
+      captureCanvas.height > 0
+    ) {
+      const autoZoom = computeAutoZoomStep(
+        trackedFinders,
+        captureCanvas.width,
+        captureCanvas.height,
+        zoomLevel,
+        Math.min(maxZoom, 3),
+      );
+      if (autoZoom !== null) {
+        lastAutoZoomTs = now;
+        setZoom(autoZoom, { userInitiated: false });
+      }
+    }
+
+    if (now < focusingUntilTs) {
+      // Keep user-initiated FOCUSING... prompt visible until lock settles.
+      onStatus({
+        state: 'focusing',
+        hint: 'FOCUSING...',
+        finders: trackedFinders,
+        frameWidth: captureCanvas.width,
+        frameHeight: captureCanvas.height,
+      });
+      return;
+    }
+
+    const guidance = result.guidance || { state: 'scanning', hint: '' };
+    if (guidance.hint) {
+      onStatus({
+        state: guidance.state,
+        hint: guidance.hint,
+        finders: trackedFinders,
+        frameWidth: captureCanvas.width,
+        frameHeight: captureCanvas.height,
+      });
+    } else if (consecutiveMisses >= 20) {
+      onStatus({
+        state: 'no-match',
+        hint: 'TAP VIEWFINDER TO FOCUS',
+        finders: trackedFinders,
+        frameWidth: captureCanvas.width,
+        frameHeight: captureCanvas.height,
+      });
+      triggerFocus({ x: 0.5, y: 0.5 }, { userInitiated: false });
+    } else {
+      onStatus({
+        state: 'scanning',
+        hint: '',
+        finders: trackedFinders,
+        frameWidth: captureCanvas.width,
+        frameHeight: captureCanvas.height,
+      });
+    }
+  }
+
+  function dispatchLiveFrame(video) {
+    if (!captureCtx || workerBusy) return;
+    const vw = video.videoWidth;
+    const vh = video.videoHeight;
+    if (!vw || !vh) return;
+
+    // Full-frame ROI (or active digital zoom crop if hardware zoom unavailable)
+    const crop =
+      zoomMode === 'digital' && zoomLevel > 1.02
+        ? computeDigitalZoomRect(vw, vh, zoomLevel)
+        : { x: 0, y: 0, width: vw, height: vh };
+
+    const scale = Math.min(1, config.fullFrameMaxWidth / Math.max(crop.width, crop.height));
+    const fw = Math.max(1, Math.round(crop.width * scale));
+    const fh = Math.max(1, Math.round(crop.height * scale));
+    resizeCanvasIfNeeded(captureCanvas, fw, fh);
+    captureCtx.drawImage(video, crop.x, crop.y, crop.width, crop.height, 0, 0, fw, fh);
+
+    const imageData = captureCtx.getImageData(0, 0, fw, fh);
+    const activeWorker = ensureWorker();
+
+    if (activeWorker) {
+      workerBusy = true;
+      const jobId = nextJobId++;
+      // Zero-copy Transferable ArrayBuffer prevents main-thread stalls.
+      activeWorker.postMessage(
+        { id: jobId, buffer: imageData.data.buffer, width: fw, height: fh, isPhoto: false },
+        [imageData.data.buffer],
+      );
+      return;
+    }
+
+    // Main-thread fallback if Web Worker is unavailable
+    const jsQR = getJsQR();
+    if (!jsQR) return;
+    const result = analyzeFramePipeline(jsQR, imageData.data, fw, fh, { isPhoto: false });
+    handleLiveAnalysisResult(result);
+  }
+
+  function tick(timestamp) {
+    if (!isRunning || isPaused || !videoEl) return;
+
+    if (
+      !workerBusy &&
+      timestamp - lastDispatchTs >= config.scanIntervalMs &&
+      videoEl.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA &&
+      videoEl.videoWidth > 0
+    ) {
+      lastDispatchTs = timestamp;
+      dispatchLiveFrame(videoEl);
+    }
+
+    rafId = window.requestAnimationFrame(tick);
+  }
+
   function stopTracks() {
     if (stream) {
-      for (const track of stream.getTracks()) {
-        track.stop();
-      }
+      for (const track of stream.getTracks()) track.stop();
       stream = null;
     }
     if (videoEl) {
@@ -407,16 +741,29 @@ export function createQrScannerEngine(options = {}) {
     startToken += 1;
     isRunning = false;
     isPaused = false;
+    workerBusy = false;
     if (rafId !== null) {
       window.cancelAnimationFrame(rafId);
       rafId = null;
     }
+    if (refocusResetTimerId !== null) {
+      window.clearTimeout(refocusResetTimerId);
+      refocusResetTimerId = null;
+    }
     stopTracks();
-    stability.reset();
-    consecutiveLowLight = 0;
+    aggregator.reset();
     consecutiveMisses = 0;
-    lastStatusKey = '';
-    emitStatus('idle', '');
+    lastRefocusTs = 0;
+    lastEvTs = 0;
+    lastAutoZoomTs = 0;
+    focusingUntilTs = 0;
+    currentEv = 0;
+    zoomLevel = 1;
+    minZoom = 1;
+    maxZoom = config.maxDigitalZoom;
+    zoomMode = 'digital';
+    emitZoomState();
+    onStatus({ state: 'idle', hint: '', finders: [] });
   }
 
   function pauseScanning() {
@@ -427,155 +774,61 @@ export function createQrScannerEngine(options = {}) {
     }
   }
 
-  function decodeLiveFrame(video) {
-    const jsQR = getJsQR();
-    if (!jsQR || !fullCtx || !cropCtx) return null;
+  async function triggerFocus(point = null, { userInitiated = false } = {}) {
+    if (!stream || !isRunning || isPaused) return false;
+    const track = getActiveTrack();
+    if (!track || typeof track.applyConstraints !== 'function') return false;
 
-    const vw = video.videoWidth;
-    const vh = video.videoHeight;
-    if (!vw || !vh) return null;
+    const now = Date.now();
+    if (!userInitiated && now - lastRefocusTs < config.refocusCooldownMs) {
+      return false;
+    }
+    lastRefocusTs = now;
 
-    // Pass 1: Fast capped full-frame decode (low CPU).
-    const fullScale = Math.min(1, config.fullFrameMaxWidth / Math.max(vw, vh));
-    const fw = Math.max(1, Math.round(vw * fullScale));
-    const fh = Math.max(1, Math.round(vh * fullScale));
-    resizeCanvasIfNeeded(fullCanvas, fw, fh);
-    fullCtx.drawImage(video, 0, 0, fw, fh);
-    const fullImg = fullCtx.getImageData(0, 0, fw, fh);
-
-    const fastHit = jsQR(fullImg.data, fw, fh, { inversionAttempts: 'dontInvert' });
-    if (fastHit && fastHit.data) {
-      return {
-        data: fastHit.data,
-        location: remapLocationToSource(fastHit.location, 0, 0, vw, vh, fw, fh),
-        frameWidth: vw,
-        frameHeight: vh,
-        pass: 'full',
-        confidence: 'clean',
-        avgLuma: 255,
-      };
+    if (userInitiated) {
+      focusingUntilTs = now + 650;
+      onStatus({
+        state: 'focusing',
+        hint: 'FOCUSING...',
+        finders: aggregator.trackedFinders,
+        frameWidth: captureCanvas.width,
+        frameHeight: captureCanvas.height,
+      });
     }
 
-    // Track ambient brightness from fast full-frame buffer.
-    const avgLuma = estimateAverageLuma(fullImg.data, fw, fh);
-
-    // Pass 2: Central reticle crop & upscale (crucial for dense or distant QR codes).
-    const crop = computeCenterCropRect(vw, vh, config.cropRatio);
-    const cw = config.cropTargetSize;
-    const ch = config.cropTargetSize;
-    resizeCanvasIfNeeded(cropCanvas, cw, ch);
-    cropCtx.imageSmoothingEnabled = true;
-    cropCtx.drawImage(video, crop.x, crop.y, crop.width, crop.height, 0, 0, cw, ch);
-    const cropImg = cropCtx.getImageData(0, 0, cw, ch);
-
-    const cropHit = jsQR(cropImg.data, cw, ch, { inversionAttempts: 'attemptBoth' });
-    if (cropHit && cropHit.data) {
-      return {
-        data: cropHit.data,
-        location: remapLocationToSource(cropHit.location, crop.x, crop.y, crop.width, crop.height, cw, ch),
-        frameWidth: vw,
-        frameHeight: vh,
-        pass: 'crop',
-        confidence: 'fallback',
-        avgLuma,
-      };
+    let applied = false;
+    try {
+      const caps = getTrackCapabilities();
+      const constraints = buildFocusTriggerConstraints(caps, point);
+      if (constraints) {
+        await track.applyConstraints(constraints);
+        applied = true;
+      }
+    } catch {
+      applied = await applyContinuousFocusIfSupported(stream);
     }
 
-    // Pass 3: Grayscale contrast stretch + adaptive threshold ONLY after standard passes miss.
-    const enhancedCrop = decodeWithFallbackPasses(jsQR, cropImg.data, cw, ch, buffers);
-    if (enhancedCrop) {
-      return {
-        data: enhancedCrop.code.data,
-        location: remapLocationToSource(
-          enhancedCrop.code.location,
-          crop.x,
-          crop.y,
-          crop.width,
-          crop.height,
-          cw,
-          ch,
-        ),
-        frameWidth: vw,
-        frameHeight: vh,
-        pass: `crop-${enhancedCrop.pass}`,
-        confidence: 'fallback',
-        avgLuma,
-      };
+    if (refocusResetTimerId !== null) {
+      window.clearTimeout(refocusResetTimerId);
     }
-
-    // Pass 4: Fallback contrast/threshold on full frame (catches off-center codes under glare).
-    const enhancedFull = decodeWithFallbackPasses(jsQR, fullImg.data, fw, fh, buffers);
-    if (enhancedFull) {
-      return {
-        data: enhancedFull.code.data,
-        location: remapLocationToSource(enhancedFull.code.location, 0, 0, vw, vh, fw, fh),
-        frameWidth: vw,
-        frameHeight: vh,
-        pass: `full-${enhancedFull.pass}`,
-        confidence: 'fallback',
-        avgLuma,
-      };
-    }
-
-    return { miss: true, avgLuma };
-  }
-
-  function tick(timestamp) {
-    if (!isRunning || isPaused || !videoEl) return;
-
-    if (
-      timestamp - lastAttemptTs >= config.scanIntervalMs &&
-      videoEl.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA &&
-      videoEl.videoWidth > 0
-    ) {
-      lastAttemptTs = timestamp;
-      const result = decodeLiveFrame(videoEl);
-
-      if (result && !result.miss) {
-        consecutiveLowLight = 0;
-        consecutiveMisses = 0;
-
-        const check = stability.record(result.data, result.confidence, Date.now());
-        if (check.confirmed) {
-          emitStatus('detected', '');
-          const shouldStop = onDetected({
-            data: result.data,
-            location: result.location,
-            frameWidth: result.frameWidth,
-            frameHeight: result.frameHeight,
-            pass: result.pass,
-            source: 'camera',
+    refocusResetTimerId = window.setTimeout(() => {
+      refocusResetTimerId = null;
+      focusingUntilTs = 0;
+      if (stream && isRunning && !isPaused) {
+        applyContinuousFocusIfSupported(stream);
+        if (userInitiated) {
+          onStatus({
+            state: 'scanning',
+            hint: '',
+            finders: aggregator.trackedFinders,
+            frameWidth: captureCanvas.width,
+            frameHeight: captureCanvas.height,
           });
-          if (shouldStop === true) {
-            pauseScanning();
-            return;
-          }
-        } else {
-          emitStatus('confirming', 'HOLD STEADY...', {
-            location: result.location,
-            frameWidth: result.frameWidth,
-            frameHeight: result.frameHeight,
-          });
-        }
-      } else if (result && result.miss) {
-        consecutiveMisses += 1;
-        if (result.avgLuma < config.lowLightLumaThreshold) {
-          consecutiveLowLight += 1;
-        } else {
-          consecutiveLowLight = 0;
-        }
-
-        if (consecutiveLowLight >= config.lowLightFramesBeforeHint) {
-          emitStatus('low-light', 'LOW LIGHT — MOVE TO BRIGHTER AREA');
-        } else if (consecutiveMisses >= config.noMatchFramesBeforeHint) {
-          emitStatus('no-match', 'HOLD STEADY — CENTER QR IN FRAME');
-        } else {
-          emitStatus('scanning', '');
         }
       }
-    }
+    }, 650);
 
-    rafId = window.requestAnimationFrame(tick);
+    return applied;
   }
 
   async function startCamera(targetVideo) {
@@ -585,31 +838,37 @@ export function createQrScannerEngine(options = {}) {
 
     if (!window.isSecureContext) {
       const error = Object.assign(new Error('HTTPS required'), { name: 'InsecureContextError' });
-      emitStatus('error', 'HTTPS REQUIRED FOR CAMERA');
+      onStatus({ state: 'error', hint: 'HTTPS REQUIRED FOR CAMERA', finders: [] });
       onError(error, false);
       return false;
     }
 
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
       const error = Object.assign(new Error('Camera unsupported'), { name: 'UnsupportedError' });
-      emitStatus('error', 'CAMERA NOT SUPPORTED');
+      onStatus({ state: 'error', hint: 'CAMERA NOT SUPPORTED', finders: [] });
       onError(error, true);
       return false;
     }
 
-    emitStatus('starting', '');
+    onStatus({ state: 'starting', hint: '', finders: [] });
 
     try {
       let mediaStream;
       try {
         mediaStream = await navigator.mediaDevices.getUserMedia(buildCameraConstraints(config));
       } catch (firstErr) {
-        // Retry with minimal constraints if advanced focusMode caused OverconstrainedError.
         if (firstErr && firstErr.name === 'OverconstrainedError') {
-          mediaStream = await navigator.mediaDevices.getUserMedia({
-            video: { facingMode: { ideal: 'environment' } },
-            audio: false,
-          });
+          try {
+            mediaStream = await navigator.mediaDevices.getUserMedia({
+              video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } },
+              audio: false,
+            });
+          } catch {
+            mediaStream = await navigator.mediaDevices.getUserMedia({
+              video: { facingMode: { ideal: 'environment' } },
+              audio: false,
+            });
+          }
         } else {
           throw firstErr;
         }
@@ -623,6 +882,21 @@ export function createQrScannerEngine(options = {}) {
       stream = mediaStream;
       await applyContinuousFocusIfSupported(mediaStream);
 
+      // Detect optical/hardware zoom capability vs digital fallback
+      const caps = getTrackCapabilities();
+      if (caps && caps.zoom && typeof caps.zoom.max === 'number' && caps.zoom.max > 1) {
+        zoomMode = 'hardware';
+        minZoom = Math.max(1, caps.zoom.min || 1);
+        maxZoom = Math.min(6, caps.zoom.max);
+        zoomLevel = minZoom;
+      } else {
+        zoomMode = 'digital';
+        minZoom = config.minDigitalZoom;
+        maxZoom = config.maxDigitalZoom;
+        zoomLevel = 1;
+      }
+      emitZoomState();
+
       if (videoEl) {
         videoEl.srcObject = mediaStream;
         await videoEl.play();
@@ -633,29 +907,26 @@ export function createQrScannerEngine(options = {}) {
         return false;
       }
 
+      ensureWorker();
       isRunning = true;
       isPaused = false;
-      lastAttemptTs = 0;
-      emitStatus('scanning', '');
+      lastDispatchTs = 0;
+      onStatus({ state: 'scanning', hint: '', finders: [] });
       rafId = window.requestAnimationFrame(tick);
       return true;
     } catch (error) {
       if (token !== startToken) return false;
-      emitStatus('error', '');
+      onStatus({ state: 'error', hint: '', finders: [] });
       onError(error, window.isSecureContext);
       return false;
     }
   }
 
   /**
-   * Multi-pass instant gallery image decoder (single match confirms immediately).
-   * Always cleans up ImageBitmap / ObjectURL handles in finally.
+   * High-resolution multi-pass photo library import (runs off-thread in worker when available).
    */
   async function decodeImageFile(file) {
-    const jsQR = getJsQR();
-    if (!jsQR || !fullCtx || !cropCtx) {
-      return { ok: false, reason: 'DECODER_UNAVAILABLE' };
-    }
+    if (!captureCtx) return { ok: false, reason: 'DECODER_UNAVAILABLE' };
 
     let source = null;
     let srcW = 0;
@@ -672,7 +943,7 @@ export function createQrScannerEngine(options = {}) {
           try {
             bitmap.close();
           } catch {
-            // Ignore already-closed bitmap.
+            // Ignore closed bitmap.
           }
         };
       } else {
@@ -689,107 +960,53 @@ export function createQrScannerEngine(options = {}) {
         releaseSource = () => URL.revokeObjectURL(objectUrl);
       }
 
-      if (!srcW || !srcH) {
-        return { ok: false, reason: 'INVALID_IMAGE' };
-      }
+      if (!srcW || !srcH) return { ok: false, reason: 'INVALID_IMAGE' };
 
-      // Attempt 1: Original image (capped only at safe 1800px ceiling for huge photos).
-      const origScale = Math.min(1, config.galleryMaxOriginalDim / Math.max(srcW, srcH));
-      const ow = Math.max(1, Math.round(srcW * origScale));
-      const oh = Math.max(1, Math.round(srcH * origScale));
-      resizeCanvasIfNeeded(fullCanvas, ow, oh);
-      fullCtx.drawImage(source, 0, 0, ow, oh);
-      const origImg = fullCtx.getImageData(0, 0, ow, oh);
+      const scale = Math.min(1, config.galleryMaxOriginalDim / Math.max(srcW, srcH));
+      const w = Math.max(1, Math.round(srcW * scale));
+      const h = Math.max(1, Math.round(srcH * scale));
+      const photoCanvas = document.createElement('canvas');
+      photoCanvas.width = w;
+      photoCanvas.height = h;
+      const photoCtx = photoCanvas.getContext('2d', { willReadFrequently: true });
+      if (!photoCtx) return { ok: false, reason: 'DECODER_UNAVAILABLE' };
 
-      const origHit = jsQR(origImg.data, ow, oh, { inversionAttempts: 'attemptBoth' });
-      if (origHit && origHit.data) {
-        return {
-          ok: true,
-          data: origHit.data,
-          location: remapLocationToSource(origHit.location, 0, 0, srcW, srcH, ow, oh),
-          pass: 'gallery-original',
-        };
-      }
+      photoCtx.drawImage(source, 0, 0, w, h);
+      const imageData = photoCtx.getImageData(0, 0, w, h);
+      // Release temporary photo canvas backing store immediately.
+      photoCanvas.width = 0;
+      photoCanvas.height = 0;
 
-      // Attempt 2: Scaled working pass (smooths moire on screen-to-screen photos).
-      const scaledScale = Math.min(1, config.galleryScaledDim / Math.max(srcW, srcH));
-      const sw = Math.max(1, Math.round(srcW * scaledScale));
-      const sh = Math.max(1, Math.round(srcH * scaledScale));
-      let workingData = origImg.data;
-      let workingW = ow;
-      let workingH = oh;
+      const activeWorker = ensureWorker();
+      let analysis = null;
 
-      if (sw !== ow || sh !== oh) {
-        resizeCanvasIfNeeded(fullCanvas, sw, sh);
-        fullCtx.drawImage(source, 0, 0, sw, sh);
-        const scaledImg = fullCtx.getImageData(0, 0, sw, sh);
-        workingData = scaledImg.data;
-        workingW = sw;
-        workingH = sh;
-
-        const scaledHit = jsQR(workingData, workingW, workingH, { inversionAttempts: 'attemptBoth' });
-        if (scaledHit && scaledHit.data) {
-          return {
-            ok: true,
-            data: scaledHit.data,
-            location: remapLocationToSource(scaledHit.location, 0, 0, srcW, srcH, workingW, workingH),
-            pass: 'gallery-scaled',
-          };
+      if (activeWorker) {
+        const jobId = nextJobId++;
+        const copyBuffer = imageData.data.slice().buffer;
+        const response = await new Promise((resolve) => {
+          pendingPhotoJobs.set(jobId, resolve);
+          activeWorker.postMessage(
+            { id: jobId, buffer: copyBuffer, width: w, height: h, isPhoto: true },
+            [copyBuffer],
+          );
+        });
+        if (response && response.ok && response.result) {
+          analysis = response.result;
         }
       }
 
-      // Attempt 3: High-contrast grayscale + adaptive threshold pass on full scaled image.
-      const enhancedFull = decodeWithFallbackPasses(jsQR, workingData, workingW, workingH, buffers);
-      if (enhancedFull) {
-        return {
-          ok: true,
-          data: enhancedFull.code.data,
-          location: remapLocationToSource(
-            enhancedFull.code.location,
-            0,
-            0,
-            srcW,
-            srcH,
-            workingW,
-            workingH,
-          ),
-          pass: `gallery-${enhancedFull.pass}`,
-        };
+      if (!analysis) {
+        const jsQR = getJsQR();
+        if (!jsQR) return { ok: false, reason: 'DECODER_UNAVAILABLE' };
+        analysis = analyzeFramePipeline(jsQR, imageData.data, w, h, { isPhoto: true });
       }
 
-      // Attempt 4: Central crop & upscale + high-contrast/threshold (screenshots & distant photos).
-      const crop = computeCenterCropRect(srcW, srcH, 0.68);
-      const cw = config.cropTargetSize;
-      const ch = config.cropTargetSize;
-      resizeCanvasIfNeeded(cropCanvas, cw, ch);
-      cropCtx.drawImage(source, crop.x, crop.y, crop.width, crop.height, 0, 0, cw, ch);
-      const cropImg = cropCtx.getImageData(0, 0, cw, ch);
-
-      const cropHit = jsQR(cropImg.data, cw, ch, { inversionAttempts: 'attemptBoth' });
-      if (cropHit && cropHit.data) {
+      if (analysis.decoded && analysis.decoded.data) {
         return {
           ok: true,
-          data: cropHit.data,
-          location: remapLocationToSource(cropHit.location, crop.x, crop.y, crop.width, crop.height, cw, ch),
-          pass: 'gallery-crop',
-        };
-      }
-
-      const enhancedCrop = decodeWithFallbackPasses(jsQR, cropImg.data, cw, ch, buffers);
-      if (enhancedCrop) {
-        return {
-          ok: true,
-          data: enhancedCrop.code.data,
-          location: remapLocationToSource(
-            enhancedCrop.code.location,
-            crop.x,
-            crop.y,
-            crop.width,
-            crop.height,
-            cw,
-            ch,
-          ),
-          pass: `gallery-crop-${enhancedCrop.pass}`,
+          data: analysis.decoded.data,
+          location: analysis.decoded.location,
+          pass: analysis.decoded.pass,
         };
       }
 
@@ -803,10 +1020,13 @@ export function createQrScannerEngine(options = {}) {
 
   function dispose() {
     stopCamera();
-    fullCanvas.width = 0;
-    fullCanvas.height = 0;
-    cropCanvas.width = 0;
-    cropCanvas.height = 0;
+    if (worker) {
+      worker.terminate();
+      worker = null;
+    }
+    pendingPhotoJobs.clear();
+    captureCanvas.width = 0;
+    captureCanvas.height = 0;
     videoEl = null;
   }
 
@@ -814,6 +1034,10 @@ export function createQrScannerEngine(options = {}) {
     startCamera,
     stopCamera,
     pauseScanning,
+    triggerFocus,
+    setZoom,
+    cycleZoom,
+    getZoomState,
     decodeImageFile,
     dispose,
   };
